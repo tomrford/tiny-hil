@@ -23,13 +23,14 @@ How these were checked:
 
 ## Build requirements
 
-- **`--symdebug:dwarf --symdebug:dwarf_version=3`.**
-  - With DWARF 4, cl2000 moves types into `.debug_types` type units. Go's
-    `debug/dwarf` reads them internally but exposes no way to follow a
-    type-unit reference, so `symbols` skips such variables.
+- **`--symdebug:dwarf`**, DWARF 3 or 4.
+  - With DWARF 4, cl2000 moves types into `.debug_types` type units. The Go
+    prototype could not follow type-unit references (Go's `debug/dwarf`
+    exposes no way to), so it required DWARF 3. The Rust port reads type
+    units through `gimli`: both fixtures give an identical layout.
   - TI's precompiled runtime library uses type units even in a DWARF 3
-    image: 11 runtime-internal variables are skipped, and lookups explain
-    why.
+    image. The Go prototype skipped those 11 runtime-internal variables;
+    the Rust port should resolve them (to confirm on the production image).
 - **Code generation.** At `-Ooff`, enabling DWARF changed generated code
   by 2 words in one file; data layout was identical. Use it for a dedicated
   build variant, not as proof that release code is unchanged.
@@ -39,23 +40,25 @@ How these were checked:
 ## TI DWARF specifics handled by `symbols`
 
 - **Units:** sizes and offsets are in 16-bit units on C28x (`float` has
-  size 2), matching C28x addressing. `File.UnitBits` is 16 for
+  size 2), matching C28x addressing. `Image::unit_bits` is 16 for
   `EM_TI_C2000`.
 - **Word order:** multi-word values store the low word at the lower
   address. Float decoding was confirmed: the other order yields denormals.
 - **Vendor tag `0x4080`:** wraps types under `volatile`, for example in
-  CLA message RAM. Go's `debug/dwarf` turns it into an opaque
-  `UnsupportedType` that loses the inner type, so `symbols` builds its own
-  type model from raw entries and treats vendor tags as transparent.
+  CLA message RAM. Go's `debug/dwarf` turned it into an opaque
+  `UnsupportedType` that lost the inner type. `symbols` builds its own type
+  model from raw entries and treats vendor tags as transparent.
 - **Pointer size:** pointer types carry no `DW_AT_byte_size`; it is taken
   from the ELF address size (2 units on C28x).
-- **Bitfields:** use DWARF 3 `DW_AT_bit_offset`, counted from the most
-  significant bit of the storage unit. They are converted to an LSB offset;
-  hardware writes and reads agree with DSLite.
+- **Bitfields:** use `DW_AT_bit_offset`, counted from the most significant
+  bit of the storage unit, in both DWARF 3 and DWARF 4 output. They are
+  converted to an LSB offset; hardware writes and reads agree with DSLite.
+  The DWARF 4 `DW_AT_data_bit_offset` form is handled but not yet seen from
+  cl2000.
 - **Function-scope variables:** these include true statics and the locals
   of stackless cores (CLA). The latter have fixed addresses in an overlaid
   scratchpad: 63 of the 91 share an address with another. They are
-  resolvable and flagged `Overlaid` when shared, but are only meaningful
+  resolvable and flagged `overlaid` when shared, but are only meaningful
   while their function runs.
 
 ## DSLite evaluator limitations

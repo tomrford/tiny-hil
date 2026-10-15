@@ -9,6 +9,22 @@ repository = "https://github.com/tomrford/tiny-hil"
 publish = false
 
 [dependencies]
+gimli = { version = "0.34.0", default-features = false, features = ["read-all", "std"] }
+object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
+thiserror = "2.0.21"
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[lints.clippy]
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+implicit_clone = "warn"
+assigning_clones = "warn"
+cloned_instead_of_copied = "warn"
+map_clone = "warn"
+inefficient_to_string = "warn"
+str_to_string = "warn"

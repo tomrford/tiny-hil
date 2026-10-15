@@ -28,6 +28,15 @@ cargo fmt --check
 
 The fixtures in `testdata` are rebuilt with `build.sh`, which needs TI's
 C2000 compiler. They are shared by the Rust and Go tests.
+`testdata/fixture.layout` is the expected layout listing of both.
+
+To compare the Rust and Go symbol readers on another image:
+
+```sh
+cargo run --example layout -- app.out > rust.layout
+(cd go && go run ./cmd/symdump app.out) > go.layout
+diff go.layout rust.layout
+```
 
 ### Go reference
 

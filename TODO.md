@@ -4,10 +4,14 @@ Rough working list for early development.
 
 ## Rust port
 
-- [ ] `symbols` on `gimli`/`object`; diff a full layout dump against the Go
-      reference on both fixtures and the production image.
-- [ ] Confirm DWARF 4 type units resolve with `gimli` (fixture and
-      production), then drop the DWARF 3 requirement from the docs.
+- [x] `symbols` on `gimli`/`object`; layout identical to Go on the fixtures.
+- [x] DWARF 4 type units resolve on the fixture.
+- [ ] Diff the layouts on the production image: `go run ./cmd/symdump
+      app.out` against `cargo run --example layout -- app.out`. Expect the
+      11 runtime variables Go skipped to appear.
+- [ ] Extend the fixture (needs cl2000): a self-referential struct, a
+      flexible array member, same-named function statics, overlaid CLA
+      locals, a signed bitfield.
 - [ ] `dslite` on `tokio`/`tokio-tungstenite`, tested against a fake server.
 - [ ] Port `symcheck` and the hardware benchmark; rerun on the F280049C.
 - [ ] Delete `go/` once the above match.
