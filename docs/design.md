@@ -1,23 +1,42 @@
-# tiny-hil: design notes
+# tiny-hil: design
 
-Agent-driven processor-in-the-loop testing for TI MCUs. Real firmware runs on a
-real LaunchPad; the debugger is the I/O channel. A build variant of the firmware
-reads its inputs from RAM instead of peripheral registers, and the tool writes
-those inputs and reads outputs over JTAG while the target runs. An agent (or a
-human) builds, flashes, then drives and observes behaviour through a CLI.
+Agent-driven processor-in-the-loop testing for TI C2000 MCUs. Real firmware
+runs on a real development board, and the on-board debug probe is the I/O
+channel. One CLI boots the target, then reads and writes the firmware's own C
+variables over JTAG while it runs. An agent (or a human) builds a debug variant
+of the firmware, starts tiny-hil, and drives and observes it from scripts.
+
+Built first and only for C28x (F280049C over XDS110). Other TI families, and
+other vendors, are reconsidered once the CLI and its workflow are proven.
 
 ## Why not host simulation
 
 Compiling C2000 firmware for the host means faking registers, porting
 intrinsics and CLA code, and ignoring the 16-bit `char`. The fakes drift from
 the real firmware. On target, the compiler, CLA, interrupts and timing are all
-real, and only the input path is swapped.
+real; only the inputs the user chooses to override change.
+
+## Principles
+
+- **Never halt the CPU at runtime.** All reads and writes happen while the
+  target runs. The only halt is the one that follows loading or reset.
+- **Any variable, by its C name.** Every fixed-address variable in the
+  executable can be read and written: globals, file statics, function statics
+  and CLA variables. No map file, aliases or declarations are required.
+- **The firmware owns its debuggability.** If the firmware overwrites a value
+  every cycle, a write from tiny-hil lasts until the next cycle. Making
+  overrides stick (compiling out register reads, adding enable flags for
+  tasks, neutering fast control loops) is done in the user's debug build
+  variant, not in tiny-hil.
+- **Scripts are shell scripts.** Tests are bash or PowerShell against a CLI
+  with `--json` output, plus a blocking `wait` for conditions.
+- **Self-contained per project.** Everything is configured by an optional
+  `tiny-hil.toml` in the project. There is no user-level config.
 
 ## What DSLite is
 
 CCS 20+ ships a debug server, `DSLite`, under `ccs/ccs_base/DebugServer/bin`.
-TI's Python and JavaScript scripting packages are thin clients of it, and the
-node "CloudAgent" only launches it.
+TI's Python and JavaScript scripting packages are thin clients of it.
 
 - Run with no arguments, `DSLite` prints `{"port":N}` on stdout and serves
   JSON over a websocket at `ws://127.0.0.1:N`.
@@ -32,18 +51,22 @@ node "CloudAgent" only launches it.
   `scripting.memory.{loadProgram,read,readOne,write}`,
   `scripting.symbols.{load,getAddress}`, `scripting.expressions.evaluate` and
   `scripting.breakpoints.*`.
-- **Inputs and versions:** it needs only a `.ccxml` and an ELF/COFF `.out`.
-  The project's CCS version and build system don't matter. The `scripting.*`
-  API exists only in CCS 20+: UniFlash 7.1's DSLite lacks it.
+- **Inputs and versions:** it needs only a `.ccxml` and an ELF `.out`. The
+  project's CCS version and build system don't matter. The `scripting.*` API
+  exists only in CCS 20+: UniFlash 7.1's DSLite lacks it.
 - **Relocatable:** a copy of `DebugServer` (minus the bundled Python),
   `emulation` (minus `analysis`), `common` and the device-family folder
   (`c2000`) runs from anywhere. That is 359 MB for C2000 over XDS110. It
   resolves its drivers relative to itself.
+- **Not used at runtime:** the expression evaluator. It never answers for
+  floats and cannot reach function statics (see
+  [symbols-findings.md](symbols-findings.md)). tiny-hil resolves names from
+  DWARF and reads and writes raw memory.
 
 ## Measurements
 
 F280049C LaunchPad (on-board XDS110, 2-pin cJTAG), production-sized firmware,
-Windows. Measured with a raw websocket client, without node or TI's packages.
+Windows. Measured with a raw websocket client.
 
 | Operation | Halted | Running |
 | --- | --- | --- |
@@ -52,99 +75,86 @@ Windows. Measured with a raw websocket client, without node or TI's packages.
 | Single write, 50 pipelined | – | 1.3–1.6 ms/op |
 | Block read, 1024 × 16-bit (5.5 → 14 MHz TCLK) | 52 → 34 ms | 60 → 41 ms |
 | 3.6 k-word RAM snapshot | – | 120 ms |
-| Halt + snapshot + run (coherent) | 150 ms | – |
 | Spawn + configure + connect | ~2.5 s | |
 | Flash erase/program (~60 k words) | ~13 s | |
 
 - **Bottleneck:** the probe, a full-speed USB device behind 2-pin cJTAG. The
   host language does not matter.
 - **Pipelining:** running-target accesses have ~8 ms latency but ~1.3 ms
-  throughput. The client must pipeline concurrent requests and coalesce
-  nearby reads into blocks.
-- **Running access:** it does not halt the CPU (`UseLegacyStopMode=0`). A
-  coherent multi-signal snapshot needs a halt, which also stops interrupts
-  unless real-time mode is used (untested).
+  throughput. The client pipelines concurrent requests and coalesces nearby
+  reads into blocks.
+- **Running access** does not halt the CPU (`UseLegacyStopMode=0`). Values
+  wider than one access can tear while the firmware updates them.
 
 ## Shape of the tool
 
-- **One Go binary:** a CLI that also runs as the daemon, in the style of
-  agent-browser and agent-sim. The CLI auto-starts the daemon and talks to it
-  over a Unix socket (macOS/Linux) or a named pipe (Windows). Output can be
-  `--json`.
+- **One Rust binary:** a CLI that also runs as the daemon. The CLI starts the
+  daemon on demand and talks to it over a Unix socket (macOS/Linux) or a
+  named pipe (Windows). Every command can print `--json`.
+- **Hosts:** macOS, x64 Linux and x64 Windows, wherever CCS 20+ runs.
 - **One daemon per machine:** it owns the probe and the DSLite child process.
-  A lockfile holds the PID, and a stale lock is cleaned up.
-- **DSLite is not bundled or redistributed.** It is found by flag, then
-  environment variable, then config file, then a default CCS 20+ install path.
-  Startup checks `scripting.versionInfo`. Organisations can pin a relocated
-  DSLite bundle with their own package manager.
-- **Daemon start sequence:**
-  1. Spawn DSLite, configure from the `.ccxml`, connect, load symbols.
-  2. Flash only if a cheap fingerprint (version/CRC symbol or a few words) differs from the `.out`, or if forced.
-  3. Reset, then run to `main` (or a later init-complete symbol) on a breakpoint.
-  4. Write initial values.
-  5. Run.
+  A global lockfile holds its PID; a stale lock is cleaned up.
+- **Idle timeout:** the daemon exits after 10 minutes without a request
+  (configurable). The target is left running.
+- **DSLite is not bundled or redistributed.** It is found from
+  `tiny-hil.toml`, then an environment variable, then the newest default
+  CCS 20+ install. Startup checks `scripting.versionInfo`.
+- **Start sequence (`up`):**
+  1. Spawn DSLite, configure from the `.ccxml`, connect, parse the `.out`.
+  2. Flash if the image differs from the target, or if forced. The core is
+     then halted at the entry point.
+  3. Write the configured defaults.
+  4. Run.
+- **Signals:** names resolve to address and type from the executable's DWARF,
+  using the real C names. Reads and writes are by address, coalesced,
+  pipelined and decoded locally. Values are range-checked against their C
+  type before they are written. C28x memory is addressed in 16-bit words; a
+  `float` spans two words, low word first.
+- **Simulation:** slow, pseudo-real-time host-side models declared in
+  `tiny-hil.toml`. Each tick reads outputs, steps the model and writes inputs.
+  Over the probe this runs at tens to a couple of hundred hertz with jitter:
+  enough to close slow loops for testing software logic, never a substitute
+  for an accurate plant. Faster or more accurate plants belong on the target.
 
-  Values must be written after the C runtime startup code, or `.cinit` and
-  module init functions overwrite them.
-- **Signals:** names resolve to address and type from the ELF's DWARF through
-  the `symbols` package, using the real C names, with no alias or map file.
-  Reads and writes are by address, batched, and decoded locally. C28x memory
-  is addressed in 16-bit words; a `float` spans two words, low word first.
-  See [symbols-findings.md](symbols-findings.md).
-- **Communication plugins (later, optional):** CAN via
-  `github.com/tomrford/gocan`, and serial. They share the daemon's clock and
-  event log, so frames and memory samples correlate.
+## Modules
+
+| Module | Role |
+| --- | --- |
+| `dslite` | Spawn and supervise DSLite; pipelined websocket protocol; typed core commands. |
+| `symbols` | ELF and DWARF (via `object` and `gimli`) to variables, paths, layouts; value encode and decode with range checks. |
+| `config` | `tiny-hil.toml`: target, program, defaults, timeout, simulation. |
+| `session` | The start sequence, flashing, and the request scheduler. |
+| `daemon` | Lockfile, IPC server, idle timeout. |
+| `cli` | Commands and output formatting. |
+| `sim` | The simulation model and its tick loop. |
 
 ## Preparing a firmware project
 
-1. **Symbols:** build with DWARF 3 (`--symdebug:dwarf
-   --symdebug:dwarf_version=3` for TI cl2000). DWARF 4 type units are not
-   supported.
-2. **Target config:** provide a `.ccxml` for the LaunchPad probe. Raising TCLK
+1. **Symbols:** build with DWARF (`--symdebug:dwarf` for TI cl2000).
+2. **Target config:** provide a `.ccxml` for the board's probe. Raising TCLK
    (e.g. 14 MHz) helps throughput.
-3. **LaunchPad build variant:**
-   - Remap pins to the LaunchPad, e.g. CAN to the on-board transceiver.
-   - Disable or satisfy bootloader and NVM checks (boot flags, app CRC).
-   - Keep the linker layout.
-4. **Injection hooks:**
-   - Route the few hardware reads (ADC results, comparator status, boot
-     flags, inter-processor links) through a `volatile` input struct when
-     the variant is built.
-   - Each input gets an override flag, so a value can come from the real
-     peripheral or from the debugger.
-   - Place the struct in RAM that every reading core can access (e.g. the
-     CLA).
-5. **Config (optional):** paths and the startup sequence (run-to symbol,
-   initial values). Signals need no map: they are the firmware's own C names.
+3. **Debug build variant** (for example a CMake target):
+   - Remap pins to the board, e.g. CAN to the on-board transceiver.
+   - Disable or satisfy bootloader and NVM checks.
+   - Compile out the peripheral reads and writes that would overwrite
+     injected values, and add enable flags for tasks as needed.
+4. **`tiny-hil.toml` (optional):** paths, defaults and simulation.
 
 ## Roadmap
 
-1. **`dslite` Go client:** spawn and supervise, a pipelined websocket protocol,
-   and typed core commands. Validate against the numbers above.
-2. **Symbols (done):** `symbols` builds its own type model from DWARF 3 and
-   matches DSLite on a production image. See
-   [symbols-findings.md](symbols-findings.md).
-3. **Daemon and CLI:** `up`, `flash`, `reset`, `run`, `halt`, `get`, `set`,
-   `snapshot`, `trace` and `down`, with a request scheduler that coalesces
-   and pipelines.
-4. **Reference firmware variant:** one end-to-end scenario per project
-   (inject inputs, assert on state).
-5. **Communication plugins**, starting with CAN.
-6. **Agent UX** (scripts, recipes, MCP), shaped by real use.
+1. **Rust port** of `dslite` and `symbols`, checked against the Go reference
+   in `go/` on the fixtures and a production image. Then `go/` is deleted.
+2. **Session, daemon and CLI:** `up`, `down`, `status`, `get`, `set`, `flash`,
+   `reset` and `wait`, with `--json`.
+3. **Simulation** from `tiny-hil.toml`.
+4. **Docs and recipes** for agents, shaped by real use.
 
-## Open questions
-
-- Ordering guarantees for interleaved pipelined writes and reads.
-- C28x real-time mode for snapshots that don't stop interrupts.
-- XDS110 firmware: DSLite 21 asks for 3.0.0.43. What does that mean for
-  older CCS installs on the same probe?
-- Whether DSLite flavours on macOS and Linux behave identically (same
-  launcher code suggests yes). ARM Linux hosts are likely unsupported.
+Open points live in [TODO.md](../TODO.md).
 
 ## Licensing and naming
 
-- **Own code:** MIT or Apache-2.0. No TI code, `.ccxml` files or device XMLs
-  are copied or redistributed; users bring their own CCS 20+ install.
+- **Own code:** MIT. No TI code, `.ccxml` files or device XMLs are copied or
+  redistributed; users bring their own CCS 20+ install.
 - **Protocol:** implemented from scratch based on TI's shipped client sources.
   DSLite binaries are not decompiled.
 - **Naming:** neutral, avoiding TI marks such as "TI", "XDS" and "LaunchPad".

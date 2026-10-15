@@ -6,11 +6,11 @@ import (
 	"testing"
 )
 
-// The fixture is testdata/fixture.c built by testdata/build.sh with TI's
+// The fixture is ../../testdata/fixture.c built by ../../testdata/build.sh with TI's
 // C2000 compiler. Expected offsets follow C28x layout: 16-bit units, 32-bit
 // values aligned to even addresses.
 func TestFixtureLifecycle(t *testing.T) {
-	file, err := Open("testdata/fixture-dwarf3.out")
+	file, err := Open("../../testdata/fixture-dwarf3.out")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestFixtureLifecycle(t *testing.T) {
 // still succeeds (libraries may be DWARF 4 inside a DWARF 3 image) and
 // lookups explain the fix.
 func TestTypeUnitsSkipped(t *testing.T) {
-	file, err := Open("testdata/fixture-dwarf4.out")
+	file, err := Open("../../testdata/fixture-dwarf4.out")
 	if err != nil {
 		t.Fatal(err)
 	}

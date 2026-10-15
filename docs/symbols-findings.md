@@ -8,7 +8,7 @@ generation tools 22.6 LTS (EABI) and DSLite 21.0, on an F280049C LaunchPad.
 
 | Image | Variables | Scalar leaves | Layout vs DSLite | Integer values vs DSLite |
 | --- | --- | --- | --- | --- |
-| `symbols/testdata/fixture-dwarf3.out`, RAM-loaded, with test patterns written | 6 | 56 | 50/50 | 28/28 |
+| `testdata/fixture-dwarf3.out`, RAM-loaded, with test patterns written | 6 | 56 | 50/50 | 28/28 |
 | Production C28x + CLA firmware (~30 k words of code) | 278 typed | 14,279 | 13,989/13,989 | 3,729/3,729 |
 
 How these were checked:

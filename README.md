@@ -1,51 +1,46 @@
 # tiny-hil
 
-Agent-driven processor-in-the-loop testing for TI MCUs. Real firmware runs on
-a real development board, and the on-board debug probe is the I/O channel. A
-CLI daemon flashes the target, writes injected inputs, and reads outputs over
-JTAG while the firmware runs.
+Agent-driven processor-in-the-loop testing for TI C2000 MCUs. Real firmware
+runs on a real development board, and the on-board debug probe is the I/O
+channel. A CLI boots the target, then reads and writes the firmware's own C
+variables over JTAG while it runs.
 
-Status: early. Working packages:
-
-- `dslite`: a Go client for the debug server that ships with Code Composer
-  Studio 20+.
-- `symbols`: resolves C paths such as `block.cal[2].gain` to address and
-  type from the executable's DWARF, and decodes and encodes values.
-
-The daemon and CLI are next. See [docs/design.md](docs/design.md) and
-[docs/symbols-findings.md](docs/symbols-findings.md).
+Status: early. The design is in [docs/design.md](docs/design.md) and open
+points are in [TODO.md](TODO.md). The Rust tool is being ported from a Go
+prototype in [go/](go), which stays as the reference until the port matches
+it on hardware.
 
 ## Requirements
 
 - A Code Composer Studio 20 or later install, which provides `DSLite`. The
   CCS version used to build your firmware does not matter. Only the `.out`
   and a `.ccxml` target configuration are needed.
-- Firmware built with `--symdebug:dwarf --symdebug:dwarf_version=3`.
+- Firmware built with `--symdebug:dwarf`.
 - The debug probe's USB drivers, installed by CCS.
 
 ## Development
 
 ```sh
+cargo test
+cargo clippy -- -D warnings
+cargo fmt --check
+```
+
+The fixtures in `testdata` are rebuilt with `build.sh`, which needs TI's
+C2000 compiler. They are shared by the Rust and Go tests.
+
+### Go reference
+
+Run from `go/`:
+
+```sh
 go test ./...
-go vet ./...
-gofmt -l .
-```
-
-Hardware tests run when a target is configured:
-
-```sh
 DSLITE_CCXML=board.ccxml DSLITE_PROGRAM=app.out DSLITE_SCRATCH=0x100 go test -run TestHardware -v ./dslite
+go run ./cmd/symcheck -ccxml board.ccxml -program ../testdata/fixture-dwarf3.out -load -write
 ```
 
-`cmd/symcheck` cross-checks `symbols` against DSLite's evaluator on a real
-target. The fixture loads into RAM, so flash is left alone:
-
-```sh
-go run ./cmd/symcheck -ccxml board.ccxml -program symbols/testdata/fixture-dwarf3.out -load -write
-```
-
-The fixtures in `symbols/testdata` are rebuilt with `build.sh`, which needs
-TI's C2000 compiler.
+`symcheck` cross-checks symbol resolution against DSLite's evaluator on a real
+target. The fixture loads into RAM, so flash is left alone.
 
 ## Disclaimer
 

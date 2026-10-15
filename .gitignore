@@ -1,4 +1,4 @@
+/target/
 *.test
 *.out
-/bin/
-!symbols/testdata/*.out
+!testdata/*.out
