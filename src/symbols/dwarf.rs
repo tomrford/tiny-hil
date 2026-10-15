@@ -16,7 +16,7 @@ use object::read::elf::FileHeader;
 use object::{Object, ObjectSection};
 
 use super::types::{BitField, Encoding, Enumerator, Field, Qualifiers, Type, TypeId, TypeKind};
-use super::{Image, Scope, Skipped, SymbolsError, Variable};
+use super::{Image, Scope, Skipped, SymbolsError, Variable, names};
 
 type Reader<'data> = EndianSlice<'data, LittleEndian>;
 type Entry<'data> = DebuggingInformationEntry<Reader<'data>>;
@@ -92,18 +92,22 @@ pub(super) fn parse(data: &[u8]) -> Result<Image, SymbolsError> {
         match builder.type_of(candidate.unit, &entry) {
             Ok(ty) => variables.push(Variable {
                 name,
+                qualified_name: String::new(),
                 scope: candidate.scope,
                 address,
                 ty,
                 overlaid: false,
             }),
             Err(err) => skipped.push(Skipped {
-                name: Variable::qualify(&candidate.scope, &name),
+                name,
+                qualified_name: String::new(),
+                scope: candidate.scope,
                 reason: err.to_string(),
             }),
         }
     }
     builder.finish();
+    names::qualify(&mut variables, &mut skipped);
 
     let mut sharing: HashMap<u64, usize> = HashMap::new();
     for variable in &variables {
@@ -111,12 +115,12 @@ pub(super) fn parse(data: &[u8]) -> Result<Image, SymbolsError> {
     }
     for variable in &mut variables {
         variable.overlaid =
-            matches!(variable.scope, Scope::Function(_)) && sharing[&variable.address] > 1;
+            matches!(variable.scope, Scope::Function { .. }) && sharing[&variable.address] > 1;
     }
     variables.sort_by(|a, b| {
         a.address
             .cmp(&b.address)
-            .then_with(|| a.qualified_name().cmp(&b.qualified_name()))
+            .then_with(|| a.qualified_name.cmp(&b.qualified_name))
     });
 
     Ok(Image {
@@ -152,10 +156,10 @@ fn fixed_address(entry: &Entry<'_>, address_size: u8) -> Option<u64> {
     )
 }
 
-/// The file name of a compilation unit path, which TI writes with
-/// backslashes on Windows.
-fn base_name(path: &str) -> String {
-    path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned()
+/// A compilation unit path with `/` separators; TI writes backslashes on
+/// Windows.
+fn unit_path(path: &str) -> String {
+    path.replace('\\', "/")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -223,7 +227,7 @@ impl<'a, 'data> Builder<'a, 'data> {
                 continue;
             }
             let file = match &unit.name {
-                Some(name) => base_name(&name.to_string_lossy()),
+                Some(name) => unit_path(&name.to_string_lossy()),
                 None => String::new(),
             };
             // Enclosing entries with children, innermost last: (depth, function name).
@@ -244,9 +248,12 @@ impl<'a, 'data> Builder<'a, 'data> {
                         Some(AttributeValue::Flag(true))
                     );
                     let scope = match function {
-                        Some(function) => Scope::Function(function),
+                        Some(function) => Scope::Function {
+                            file: file.clone(),
+                            function,
+                        },
                         None if external => Scope::Global,
-                        None => Scope::File(file.clone()),
+                        None => Scope::File { file: file.clone() },
                     };
                     found.push(Candidate {
                         unit: index,

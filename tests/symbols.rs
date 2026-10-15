@@ -36,22 +36,32 @@ fn variables_have_scopes() {
         for (name, scope) in [
             ("g_block", Scope::Global),
             ("g_shared", Scope::Global),
-            ("fixture.c::s_counter", Scope::File("fixture.c".to_owned())),
+            (
+                "fixture.c::s_counter",
+                Scope::File {
+                    file: "fixture.c".to_owned(),
+                },
+            ),
             (
                 "fixture_tick::s_calls",
-                Scope::Function("fixture_tick".to_owned()),
+                Scope::Function {
+                    file: "fixture.c".to_owned(),
+                    function: "fixture_tick".to_owned(),
+                },
             ),
         ] {
             let variable = image
                 .variable(name)
                 .unwrap_or_else(|err| panic!("{name}: {err}"));
             assert_eq!(variable.scope, scope, "{name}");
-            assert_eq!(variable.qualified_name(), name);
+            assert_eq!(variable.qualified_name, name);
         }
         // Unqualified names find a unique static.
         assert_eq!(
             image.variable("s_counter").unwrap().scope,
-            Scope::File("fixture.c".to_owned())
+            Scope::File {
+                file: "fixture.c".to_owned()
+            }
         );
     });
 }

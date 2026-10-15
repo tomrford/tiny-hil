@@ -4,8 +4,8 @@
 //! Every variable with a fixed address is visible: globals, file-scope
 //! statics, function-scope statics and the locals of stackless cores (CLA).
 //! Stack and register locals are not. Paths use C syntax from a variable,
-//! `block.cal[2].gain`; statics that share a name are qualified by their file
-//! or function, `timer.c::ticks`, `tick::calls`.
+//! `block.cal[2].gain`; statics are qualified by their file or function,
+//! `timer.c::ticks`, `tick::calls` (see `names.rs`).
 //!
 //! Sizes and offsets are in target addressable units, as DWARF reports them:
 //! 16-bit words on C28x, bytes elsewhere.
@@ -13,6 +13,7 @@
 mod dump;
 mod dwarf;
 mod error;
+mod names;
 mod path;
 mod types;
 mod value;
@@ -31,7 +32,6 @@ pub struct Image {
     pub unit_bits: u32,
     /// Sorted by address, then qualified name.
     pub variables: Vec<Variable>,
-    /// Fixed-address variables whose type could not be modelled.
     pub skipped: Vec<Skipped>,
     types: Vec<Type>,
 }
@@ -40,6 +40,9 @@ pub struct Image {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Variable {
     pub name: String,
+    /// The shortest unique name in the image: `name`, `file.c::name`,
+    /// `function::name` or `dir/file.c::function::name`. See `names.rs`.
+    pub qualified_name: String,
     pub scope: Scope,
     pub address: u64,
     pub ty: TypeId,
@@ -50,20 +53,30 @@ pub struct Variable {
     pub overlaid: bool,
 }
 
-/// Where a variable is visible in C.
+/// Where a variable is visible in C. Files are compile unit paths as the
+/// compiler recorded them, with `/` separators.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
     Global,
-    /// A file-scope static, by source file base name.
-    File(String),
-    /// A function-scope variable, by function name.
-    Function(String),
+    File { file: String },
+    Function { file: String, function: String },
 }
 
+impl Scope {
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            Self::Global => None,
+            Self::File { file } | Self::Function { file, .. } => Some(file),
+        }
+    }
+}
+
+/// A fixed-address variable whose type could not be modelled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skipped {
-    /// Qualified as in [`Variable::qualified_name`].
     pub name: String,
+    pub qualified_name: String,
+    pub scope: Scope,
     pub reason: String,
 }
 
@@ -74,27 +87,6 @@ pub struct Location {
     pub address: u64,
     pub ty: TypeId,
     pub bits: Option<BitField>,
-}
-
-impl Variable {
-    /// The name, prefixed with `owner::` for statics.
-    pub fn qualified_name(&self) -> String {
-        Self::qualify(&self.scope, &self.name)
-    }
-
-    fn owner(&self) -> Option<&str> {
-        match &self.scope {
-            Scope::Global => None,
-            Scope::File(owner) | Scope::Function(owner) => Some(owner),
-        }
-    }
-
-    fn qualify(scope: &Scope, name: &str) -> String {
-        match scope {
-            Scope::Global => name.to_owned(),
-            Scope::File(owner) | Scope::Function(owner) => format!("{owner}::{name}"),
-        }
-    }
 }
 
 impl Image {
@@ -113,7 +105,8 @@ impl Image {
         dwarf::parse(data)
     }
 
-    /// Finds a variable by name or qualified name (`owner::name`). An
+    /// Finds a variable by name or by any qualified form that is unique
+    /// (`file.c::name`, `function::name`, `file.c::function::name`). An
     /// unqualified name prefers a global, then a unique static.
     pub fn variable(&self, name: &str) -> Result<&Variable, SymbolsError> {
         let path: Path = name.parse()?;
@@ -131,9 +124,9 @@ impl Image {
             .variables
             .iter()
             .filter(|variable| variable.name == root.name)
-            .filter(|variable| root.owner.is_none() || variable.owner() == root.owner.as_deref())
+            .filter(|variable| names::owners_match(&variable.scope, &root.owners))
             .collect();
-        if root.owner.is_none()
+        if root.owners.is_empty()
             && let Some(global) = matches
                 .iter()
                 .find(|variable| variable.scope == Scope::Global)
@@ -142,26 +135,22 @@ impl Image {
         }
         match matches.as_slice() {
             [variable] => Ok(variable),
-            [] => {
-                let wanted = root.to_string();
-                let suffix = format!("::{}", root.name);
-                let skipped = self.skipped.iter().find(|skipped| {
-                    skipped.name == wanted
-                        || (root.owner.is_none() && skipped.name.ends_with(&suffix))
-                });
-                Err(match skipped {
+            [] => Err(
+                match self.skipped.iter().find(|skipped| {
+                    skipped.name == root.name && names::owners_match(&skipped.scope, &root.owners)
+                }) {
                     Some(skipped) => SymbolsError::Skipped {
-                        name: skipped.name.clone(),
+                        name: skipped.qualified_name.clone(),
                         reason: skipped.reason.clone(),
                     },
-                    None => SymbolsError::NoVariable(wanted),
-                })
-            }
+                    None => SymbolsError::NoVariable(root.to_string()),
+                },
+            ),
             candidates => Err(SymbolsError::Ambiguous {
                 name: root.to_string(),
                 candidates: candidates
                     .iter()
-                    .map(|variable| variable.qualified_name())
+                    .map(|variable| variable.qualified_name.clone())
                     .collect(),
             }),
         }

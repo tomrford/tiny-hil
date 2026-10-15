@@ -78,8 +78,13 @@ These favour resolving symbols ourselves and reading memory raw:
 
 Agents use the real C names: no alias layer is needed.
 - **Globals:** `g_block.cal[2].gain`.
-- **File statics:** `file.c::name`.
-- **Function statics:** `function::name`.
-- **Unqualified names:** these prefer a global, then a unique static.
-  Ambiguous names are rejected with the qualified candidates listed.
+- **File statics:** `file.c::name`. If two source files share a base name,
+  the shortest distinguishing path suffix: `motor/control.c::state`.
+- **Function statics:** `function::name`. If static functions in different
+  files share a name, prefixed with the file: `control.c::init::calls`.
+  In C, (file, function, name) is unique, short of two same-named statics
+  in different blocks of one function.
+- **Lookups** accept any form that matches exactly one variable.
+  Unqualified names prefer a global, then a unique static. Ambiguous names
+  are rejected with the qualified candidates listed.
 - **Stack locals:** these have no fixed address and are out of scope.

@@ -20,10 +20,10 @@ impl Image {
         for variable in &self.variables {
             let scope = match variable.scope {
                 Scope::Global => "global",
-                Scope::File(_) => "file",
-                Scope::Function(_) => "function",
+                Scope::File { .. } => "file",
+                Scope::Function { .. } => "function",
             };
-            let name = variable.qualified_name();
+            let name = variable.qualified_name.clone();
             let _ = write!(
                 out,
                 "var {name}\t{scope}\t{:#x}\t{}",
@@ -65,7 +65,7 @@ impl Image {
             }
         }
         for skipped in &self.skipped {
-            let _ = writeln!(out, "skip {}", skipped.name);
+            let _ = writeln!(out, "skip {}", skipped.qualified_name);
         }
         out
     }

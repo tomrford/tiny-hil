@@ -11,11 +11,11 @@ pub struct Path {
     pub steps: Vec<Step>,
 }
 
-/// The variable a path starts from. `owner` qualifies statics: a source file
-/// base name or a function name.
+/// The variable a path starts from. `owners` qualify statics: a source file
+/// path suffix, a function name, or both (`file.c::function::name`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Root {
-    pub owner: Option<String>,
+    pub owners: Vec<String>,
     pub name: String,
 }
 
@@ -33,15 +33,21 @@ impl FromStr for Path {
             path: text.to_owned(),
             reason,
         };
-        // Owners may contain dots (file names), so split them off first.
-        let (owner, rest) = match text.split_once("::") {
-            Some(("", _)) => return Err(bad("empty owner before ::")),
-            Some((owner, rest)) => (Some(owner.to_owned()), rest),
-            None => (None, text),
+        // Owners may contain dots and slashes (file paths), and members
+        // cannot contain ::, so everything before the last :: is owners.
+        let (owners, rest) = match text.rsplit_once("::") {
+            Some((owners, rest)) => {
+                let owners: Vec<String> = owners.split("::").map(str::to_owned).collect();
+                if owners.iter().any(String::is_empty) {
+                    return Err(bad("empty owner before ::"));
+                }
+                (owners, rest)
+            }
+            None => (Vec::new(), text),
         };
         let end = rest.find(['.', '[']).unwrap_or(rest.len());
         let name = identifier(&rest[..end]).ok_or_else(|| bad("expected a variable name"))?;
-        let root = Root { owner, name };
+        let root = Root { owners, name };
 
         let mut steps = Vec::new();
         let mut rest = &rest[end..];
@@ -81,10 +87,10 @@ fn identifier(text: &str) -> Option<String> {
 
 impl fmt::Display for Root {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.owner {
-            Some(owner) => write!(f, "{owner}::{}", self.name),
-            None => f.write_str(&self.name),
+        for owner in &self.owners {
+            write!(f, "{owner}::")?;
         }
+        f.write_str(&self.name)
     }
 }
 
@@ -118,11 +124,12 @@ mod tests {
             "fixture.c::s_counter",
             "fixture_tick::s_calls",
             "timer.c::state.slots[3].next",
+            "motor/control.c::init::calls[0]",
         ] {
             assert_eq!(parse(text).to_string(), text);
         }
         let path = parse("fixture.c::s_counter.x[ 4 ]");
-        assert_eq!(path.root.owner.as_deref(), Some("fixture.c"));
+        assert_eq!(path.root.owners, ["fixture.c"]);
         assert_eq!(path.root.name, "s_counter");
         assert_eq!(path.steps, [Step::Field("x".to_owned()), Step::Index(4)]);
     }
@@ -132,6 +139,7 @@ mod tests {
         for (text, reason) in [
             ("", "variable name"),
             ("::x", "empty owner"),
+            ("a::::x", "empty owner"),
             ("a.", "field name"),
             ("a..b", "field name"),
             ("a[", "unclosed"),

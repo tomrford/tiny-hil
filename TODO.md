@@ -8,13 +8,17 @@ Rough working list for early development.
 - [x] DWARF 4 type units resolve on the fixture.
 - [ ] Diff the layouts on the production image: `go run ./cmd/symdump
       app.out` against `cargo run --example layout -- app.out`. Expect the
-      11 runtime variables Go skipped to appear.
+      11 runtime variables Go skipped to appear, and longer qualified names
+      wherever file base names or static function names collide.
 - [ ] Extend the fixture (needs cl2000): a self-referential struct, a
       flexible array member, same-named function statics, overlaid CLA
       locals, a signed bitfield.
 - [ ] `dslite` on `tokio`/`tokio-tungstenite`, tested against a fake server.
 - [ ] Port `symcheck` and the hardware benchmark; rerun on the F280049C.
 - [ ] Delete `go/` once the above match.
+- [ ] After production parity, delete the parity tooling:
+      `src/symbols/dump.rs`, `examples/layout.rs`, `testdata/fixture.layout`
+      and the `layout_matches_reference` test.
 
 ## Hardware questions
 
