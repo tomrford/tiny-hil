@@ -1,12 +1,17 @@
 //! Converting between memory units and C values.
 //!
+//! [`Image::scalar`] checks once that a location can be read and written as a
+//! value and returns a [`Scalar`]: the exact units to access plus how to
+//! interpret them. A `Scalar` is self-contained, so the memory layer can keep
+//! it without the image.
+//!
 //! Memory is a slice of addressable units, lowest address first, one `u64`
 //! per unit. Multi-unit values are little-endian in units: the low 16-bit
 //! word sits at the lower address on C28x.
 
 use std::fmt;
 
-use super::types::{Encoding, TypeKind};
+use super::types::{BitField, Encoding, TypeKind};
 use super::{Image, Location, SymbolsError};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,47 +33,95 @@ impl fmt::Display for Value {
     }
 }
 
-/// How a scalar's bits are read.
-#[derive(Clone, Copy)]
-enum Class {
+/// How a scalar's bits are read. Integer widths are the value's width: the
+/// bitfield size, or the whole storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repr {
     Bool,
-    Signed,
-    Unsigned,
-    Float,
+    Signed(u32),
+    Unsigned(u32),
+    Float32,
+    Float64,
 }
 
-/// The scalar at a location: its class, value width and storage size.
-struct Scalar {
-    class: Class,
-    bits: u32,
-    units: usize,
+/// A value-sized access: `units` units at `address`, or a bit range of them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scalar {
+    pub path: String,
+    /// The C type, for messages.
+    pub type_name: String,
+    pub address: u64,
+    pub units: usize,
+    pub repr: Repr,
+    pub bits: Option<BitField>,
+    unit_bits: u32,
+}
+
+/// The result of encoding: units to write, and which of their bits the value
+/// owns. Whole values own every bit and can be written directly; bitfields
+/// need a read-modify-write, `(current & !mask) | units`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Write {
+    pub units: Vec<u64>,
+    pub mask: Vec<u64>,
+    partial: bool,
+    path: String,
+}
+
+impl Write {
+    /// Whether neighbouring bits in the same units must be preserved.
+    pub fn is_partial(&self) -> bool {
+        self.partial
+    }
+
+    /// Merges the value into the units as last read.
+    pub fn apply(&self, current: &[u64]) -> Result<Vec<u64>, SymbolsError> {
+        if current.len() != self.units.len() {
+            return Err(SymbolsError::UnitCount {
+                path: self.path.clone(),
+                need: self.units.len(),
+                got: current.len(),
+            });
+        }
+        Ok(current
+            .iter()
+            .zip(&self.units)
+            .zip(&self.mask)
+            .map(|((current, units), mask)| current & !mask | units)
+            .collect())
+    }
 }
 
 impl Image {
-    /// Interprets the units read at a location.
-    pub fn decode(&self, location: &Location, units: &[u64]) -> Result<Value, SymbolsError> {
-        let scalar = self.scalar(location)?;
-        if units.len() != scalar.units {
-            return Err(SymbolsError::UnitCount {
-                path: location.path.clone(),
-                need: scalar.units,
-                got: units.len(),
-            });
-        }
-        let mut raw = self.assemble(units);
-        if let Some(bits) = location.bits {
-            raw = raw >> bits.offset & mask(bits.size);
-        }
-        Ok(match scalar.class {
-            Class::Bool => Value::Bool(raw != 0),
-            Class::Unsigned => Value::Uint(raw),
-            Class::Signed => {
-                let shift = 64 - scalar.bits;
-                Value::Int((raw << shift) as i64 >> shift)
+    /// Checks that a location holds a value this codec can read and write.
+    pub fn scalar(&self, location: &Location) -> Result<Scalar, SymbolsError> {
+        let ty = self.ty(location.ty);
+        let not_scalar = || SymbolsError::NotScalar {
+            path: location.path.clone(),
+            ty: self.type_name(location.ty),
+        };
+        let units = location.bits.map_or(ty.size, |bits| bits.storage);
+        let storage_bits = units
+            .checked_mul(u64::from(self.unit_bits))
+            .filter(|bits| (1..=64).contains(bits))
+            .ok_or_else(not_scalar)? as u32;
+        let width = match location.bits {
+            Some(bits) if bits.size == 0 || bits.offset + bits.size > storage_bits => {
+                return Err(not_scalar());
             }
-            Class::Float => match scalar.bits {
-                32 => Value::Float(f64::from(f32::from_bits(raw as u32))),
-                64 => Value::Float(f64::from_bits(raw)),
+            Some(bits) => bits.size,
+            None => storage_bits,
+        };
+        let repr = match &ty.kind {
+            TypeKind::Base(Encoding::Bool) => Repr::Bool,
+            TypeKind::Base(Encoding::Signed) => Repr::Signed(width),
+            TypeKind::Enum { signed: true, .. } => Repr::Signed(width),
+            TypeKind::Base(Encoding::Unsigned) | TypeKind::Enum { .. } | TypeKind::Pointer(_) => {
+                Repr::Unsigned(width)
+            }
+            TypeKind::Base(Encoding::Float) if location.bits.is_none() => match width {
+                32 => Repr::Float32,
+                64 => Repr::Float64,
                 bits => {
                     return Err(SymbolsError::FloatWidth {
                         path: location.path.clone(),
@@ -76,88 +129,76 @@ impl Image {
                     });
                 }
             },
+            _ => return Err(not_scalar()),
+        };
+        Ok(Scalar {
+            path: location.path.clone(),
+            type_name: self.type_name(location.ty),
+            address: location.address,
+            units: units as usize,
+            repr,
+            bits: location.bits,
+            unit_bits: self.unit_bits,
         })
     }
+}
 
-    /// The units to write for a value. Bitfields need `current`, the storage
-    /// units as last read, so neighbouring fields are preserved.
-    ///
-    /// Values must fit the C type: integers in range, floats only into
-    /// integer types when integral. Booleans write 0 or 1 into any integer.
-    pub fn encode(
-        &self,
-        location: &Location,
-        value: Value,
-        current: Option<&[u64]>,
-    ) -> Result<Vec<u64>, SymbolsError> {
-        let scalar = self.scalar(location)?;
-        let mut raw = match scalar.class {
-            Class::Float => self.float_bits(location, &scalar, value)?,
-            Class::Bool => match value {
-                Value::Bool(value) => u64::from(value),
-                _ => self.integer_bits(location, 0, 1, scalar.bits, value)?,
-            },
-            Class::Signed => {
-                let max = (1i128 << (scalar.bits - 1)) - 1;
-                self.integer_bits(location, -max - 1, max, scalar.bits, value)?
-            }
-            Class::Unsigned => {
-                let max = (1i128 << scalar.bits) - 1;
-                self.integer_bits(location, 0, max, scalar.bits, value)?
-            }
-        };
-        if let Some(bits) = location.bits {
-            let current = current
-                .filter(|current| current.len() == scalar.units)
-                .ok_or_else(|| SymbolsError::NeedCurrent {
-                    path: location.path.clone(),
-                    units: scalar.units,
-                })?;
-            let field = mask(bits.size) << bits.offset;
-            raw = self.assemble(current) & !field | raw << bits.offset;
-        }
-        let unit_mask = mask(self.unit_bits);
-        Ok((0..scalar.units)
-            .map(|index| raw >> (index as u32 * self.unit_bits) & unit_mask)
-            .collect())
-    }
-
-    fn scalar(&self, location: &Location) -> Result<Scalar, SymbolsError> {
-        let ty = self.ty(location.ty);
-        let class = match ty.kind {
-            TypeKind::Base(Encoding::Bool) => Class::Bool,
-            TypeKind::Base(Encoding::Signed) | TypeKind::Enum(_) => Class::Signed,
-            TypeKind::Base(Encoding::Unsigned) | TypeKind::Pointer(_) => Class::Unsigned,
-            TypeKind::Base(Encoding::Float) => Class::Float,
-            _ => {
-                return Err(SymbolsError::NotScalar {
-                    path: location.path.clone(),
-                    ty: self.type_name(location.ty),
-                });
-            }
-        };
-        let storage_bits = ty.size * u64::from(self.unit_bits);
-        if storage_bits == 0 || storage_bits > 64 {
-            return Err(SymbolsError::NotScalar {
-                path: location.path.clone(),
-                ty: self.type_name(location.ty),
+impl Scalar {
+    /// Interprets the units read at the scalar's address.
+    pub fn decode(&self, units: &[u64]) -> Result<Value, SymbolsError> {
+        if units.len() != self.units {
+            return Err(SymbolsError::UnitCount {
+                path: self.path.clone(),
+                need: self.units,
+                got: units.len(),
             });
         }
-        Ok(Scalar {
-            class,
-            bits: location.bits.map_or(storage_bits as u32, |bits| bits.size),
-            units: ty.size as usize,
+        let mut raw = self.assemble(units);
+        if let Some(bits) = self.bits {
+            raw = raw >> bits.offset & mask(bits.size);
+        }
+        Ok(match self.repr {
+            Repr::Bool => Value::Bool(raw != 0),
+            Repr::Unsigned(_) => Value::Uint(raw),
+            Repr::Signed(width) => {
+                let shift = 64 - width;
+                Value::Int((raw << shift) as i64 >> shift)
+            }
+            Repr::Float32 => Value::Float(f64::from(f32::from_bits(raw as u32))),
+            Repr::Float64 => Value::Float(f64::from_bits(raw)),
         })
     }
 
-    fn integer_bits(
-        &self,
-        location: &Location,
-        min: i128,
-        max: i128,
-        bits: u32,
-        value: Value,
-    ) -> Result<u64, SymbolsError> {
+    /// Encodes a value that fits the C type: integers in range, floats into
+    /// integer types only when integral. Booleans write 0 or 1 into any
+    /// integer.
+    pub fn encode(&self, value: Value) -> Result<Write, SymbolsError> {
+        let mut raw = match self.repr {
+            Repr::Bool => match value {
+                Value::Bool(value) => u64::from(value),
+                _ => self.integer(0, 1, 1, value)?,
+            },
+            Repr::Signed(width) => {
+                let max = (1i128 << (width - 1)) - 1;
+                self.integer(-max - 1, max, width, value)?
+            }
+            Repr::Unsigned(width) => self.integer(0, (1i128 << width) - 1, width, value)?,
+            Repr::Float32 | Repr::Float64 => self.float(value)?,
+        };
+        let mut owned = mask(self.units as u32 * self.unit_bits);
+        if let Some(bits) = self.bits {
+            owned = mask(bits.size) << bits.offset;
+            raw <<= bits.offset;
+        }
+        Ok(Write {
+            units: self.split(raw),
+            mask: self.split(owned),
+            partial: self.bits.is_some(),
+            path: self.path.clone(),
+        })
+    }
+
+    fn integer(&self, min: i128, max: i128, width: u32, value: Value) -> Result<u64, SymbolsError> {
         let wide = match value {
             Value::Bool(value) => i128::from(value),
             Value::Int(value) => i128::from(value),
@@ -165,60 +206,49 @@ impl Image {
             Value::Float(value) if value.fract() == 0.0 => value as i128,
             Value::Float(value) => {
                 return Err(SymbolsError::NotInteger {
-                    path: location.path.clone(),
+                    path: self.path.clone(),
                     value,
                 });
             }
         };
         if wide < min || wide > max {
             return Err(SymbolsError::OutOfRange {
-                path: location.path.clone(),
-                ty: self.type_name(location.ty),
+                path: self.path.clone(),
+                ty: self.type_name.clone(),
                 value: value.to_string(),
                 min: min.to_string(),
                 max: max.to_string(),
             });
         }
-        Ok(wide as u64 & mask(bits))
+        Ok(wide as u64 & mask(width))
     }
 
-    fn float_bits(
-        &self,
-        location: &Location,
-        scalar: &Scalar,
-        value: Value,
-    ) -> Result<u64, SymbolsError> {
+    fn float(&self, value: Value) -> Result<u64, SymbolsError> {
         let float = match value {
             Value::Float(value) => value,
             Value::Int(value) => value as f64,
             Value::Uint(value) => value as f64,
             Value::Bool(_) => {
                 return Err(SymbolsError::Mismatch {
-                    path: location.path.clone(),
-                    ty: self.type_name(location.ty),
+                    path: self.path.clone(),
+                    ty: self.type_name.clone(),
                     value: value.to_string(),
                 });
             }
         };
-        match scalar.bits {
-            32 => {
-                if float.is_finite() && float.abs() > f64::from(f32::MAX) {
-                    return Err(SymbolsError::OutOfRange {
-                        path: location.path.clone(),
-                        ty: self.type_name(location.ty),
-                        value: value.to_string(),
-                        min: f32::MIN.to_string(),
-                        max: f32::MAX.to_string(),
-                    });
-                }
-                Ok(u64::from((float as f32).to_bits()))
-            }
-            64 => Ok(float.to_bits()),
-            bits => Err(SymbolsError::FloatWidth {
-                path: location.path.clone(),
-                bits,
-            }),
+        if self.repr == Repr::Float64 {
+            return Ok(float.to_bits());
         }
+        if float.is_finite() && float.abs() > f64::from(f32::MAX) {
+            return Err(SymbolsError::OutOfRange {
+                path: self.path.clone(),
+                ty: self.type_name.clone(),
+                value: value.to_string(),
+                min: f32::MIN.to_string(),
+                max: f32::MAX.to_string(),
+            });
+        }
+        Ok(u64::from((float as f32).to_bits()))
     }
 
     fn assemble(&self, units: &[u64]) -> u64 {
@@ -228,6 +258,13 @@ impl Image {
             .rev()
             .fold(0, |raw, unit| raw << self.unit_bits | unit & unit_mask)
     }
+
+    fn split(&self, raw: u64) -> Vec<u64> {
+        let unit_mask = mask(self.unit_bits);
+        (0..self.units)
+            .map(|index| raw >> (index as u32 * self.unit_bits) & unit_mask)
+            .collect()
+    }
 }
 
 fn mask(bits: u32) -> u64 {
@@ -235,5 +272,70 @@ fn mask(bits: u32) -> u64 {
         u64::MAX
     } else {
         (1 << bits) - 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scalar(repr: Repr, units: usize, bits: Option<BitField>) -> Scalar {
+        Scalar {
+            path: "x".to_owned(),
+            type_name: "t".to_owned(),
+            address: 0,
+            units,
+            repr,
+            bits,
+            unit_bits: 16,
+        }
+    }
+
+    #[test]
+    fn unsigned_enums_keep_their_full_range() {
+        let wide = scalar(Repr::Unsigned(32), 2, None);
+        assert_eq!(
+            wide.decode(&[0xFFFF, 0xFFFF]).unwrap(),
+            Value::Uint(0xFFFF_FFFF)
+        );
+        assert_eq!(
+            wide.encode(Value::Uint(0xFFFF_FFFF)).unwrap().units,
+            [0xFFFF, 0xFFFF]
+        );
+        assert!(wide.encode(Value::Int(-1)).is_err());
+    }
+
+    #[test]
+    fn bitfields_use_their_own_storage() {
+        // A 1-bit field in one unit of storage, whatever its declared type.
+        let bits = BitField {
+            offset: 4,
+            size: 1,
+            storage: 1,
+        };
+        let flag = scalar(Repr::Unsigned(1), 1, Some(bits));
+        let write = flag.encode(Value::Bool(true)).unwrap();
+        assert!(write.is_partial());
+        assert_eq!(
+            (write.units.as_slice(), write.mask.as_slice()),
+            (&[0x10][..], &[0x10][..])
+        );
+        assert_eq!(write.apply(&[0xFF0F]).unwrap(), [0xFF1F]);
+        assert!(write.apply(&[0, 0]).is_err());
+        assert_eq!(flag.decode(&[0x0010]).unwrap(), Value::Uint(1));
+    }
+
+    #[test]
+    fn signed_bitfields_sign_extend() {
+        let bits = BitField {
+            offset: 3,
+            size: 5,
+            storage: 1,
+        };
+        let field = scalar(Repr::Signed(5), 1, Some(bits));
+        let write = field.encode(Value::Int(-16)).unwrap();
+        assert_eq!(write.units, [0b1000_0000]);
+        assert_eq!(field.decode(&write.units).unwrap(), Value::Int(-16));
+        assert!(field.encode(Value::Int(16)).is_err());
     }
 }

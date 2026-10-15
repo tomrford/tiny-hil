@@ -16,7 +16,7 @@ use object::read::elf::FileHeader;
 use object::{Object, ObjectSection};
 
 use super::types::{BitField, Encoding, Enumerator, Field, Qualifiers, Type, TypeId, TypeKind};
-use super::{Image, Scope, Skipped, SymbolsError, Variable, names};
+use super::{Image, Scope, SymbolsError, Variable, names};
 
 type Reader<'data> = EndianSlice<'data, LittleEndian>;
 type Entry<'data> = DebuggingInformationEntry<Reader<'data>>;
@@ -79,7 +79,6 @@ pub(super) fn parse(data: &[u8]) -> Result<Image, SymbolsError> {
 
     let mut builder = Builder::new(&dwarf, &units, signatures, unit_bits);
     let mut variables = Vec::new();
-    let mut skipped = Vec::new();
     for candidate in builder.candidates()? {
         let unit = &units[candidate.unit];
         let entry = unit.entry(candidate.offset)?;
@@ -89,25 +88,19 @@ pub(super) fn parse(data: &[u8]) -> Result<Image, SymbolsError> {
         let Some(address) = fixed_address(&entry, unit.header.address_size()) else {
             continue;
         };
-        match builder.type_of(candidate.unit, &entry) {
-            Ok(ty) => variables.push(Variable {
-                name,
-                qualified_name: String::new(),
-                scope: candidate.scope,
-                address,
-                ty,
-                overlaid: false,
-            }),
-            Err(err) => skipped.push(Skipped {
-                name,
-                qualified_name: String::new(),
-                scope: candidate.scope,
-                reason: err.to_string(),
-            }),
-        }
+        variables.push(Variable {
+            name,
+            qualified_name: String::new(),
+            scope: candidate.scope,
+            address,
+            ty: builder
+                .type_of(candidate.unit, &entry)
+                .map_err(|err| err.to_string()),
+            overlaid: false,
+        });
     }
-    builder.finish();
-    names::qualify(&mut variables, &mut skipped);
+    let types = builder.finish();
+    names::qualify(&mut variables);
 
     let mut sharing: HashMap<u64, usize> = HashMap::new();
     for variable in &variables {
@@ -126,8 +119,7 @@ pub(super) fn parse(data: &[u8]) -> Result<Image, SymbolsError> {
     Ok(Image {
         unit_bits,
         variables,
-        skipped,
-        types: builder.types,
+        types,
     })
 }
 
@@ -162,11 +154,15 @@ fn unit_path(path: &str) -> String {
     path.replace('\\', "/")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum State {
+/// A type in the arena while it is being built.
+enum Slot {
+    /// Allocated, e.g. as a pointer target, but not built yet.
     Pending,
+    /// Being built: meeting it again means the type contains itself.
     Building,
-    Done,
+    Ready(Type),
+    /// Cached so a shared unsupported type is not rebuilt per variable.
+    Failed(String),
 }
 
 struct Builder<'a, 'data> {
@@ -174,12 +170,10 @@ struct Builder<'a, 'data> {
     units: &'a [Unit<Reader<'data>>],
     signatures: HashMap<DebugTypeSignature, Key>,
     unit_bits: u32,
-    types: Vec<Type>,
-    states: Vec<State>,
+    slots: Vec<Slot>,
     ids: HashMap<Key, TypeId>,
-    /// Allocated but not yet built: pointer targets, and types whose build
-    /// failed.
-    queue: Vec<(Key, TypeId)>,
+    /// Allocated but possibly not built: pointer targets.
+    queue: Vec<Key>,
     void: TypeId,
 }
 
@@ -195,28 +189,32 @@ impl<'a, 'data> Builder<'a, 'data> {
             units,
             signatures,
             unit_bits,
-            types: vec![Type::void()],
-            states: vec![State::Done],
+            slots: vec![Slot::Ready(Type::void())],
             ids: HashMap::new(),
             queue: Vec::new(),
             void: TypeId(0),
         }
     }
 
-    /// Builds the queued types. Those that still fail become
-    /// [`TypeKind::Unknown`]: they are only reachable through pointers.
-    fn finish(&mut self) {
-        while let Some((key, id)) = self.queue.pop() {
-            if self.states[id.0] == State::Pending && self.build(key).is_err() {
-                self.types[id.0] = Type {
+    /// Builds the queued pointer targets and returns the arena. Types that
+    /// failed become [`TypeKind::Unknown`]: variables of those types already
+    /// hold the failure, so only pointers can still reach them.
+    fn finish(mut self) -> Vec<Type> {
+        while let Some(key) = self.queue.pop() {
+            let _ = self.build(key);
+        }
+        self.slots
+            .into_iter()
+            .map(|slot| match slot {
+                Slot::Ready(ty) => ty,
+                Slot::Pending | Slot::Building | Slot::Failed(_) => Type {
                     name: None,
                     size: 0,
                     qualifiers: Qualifiers::default(),
                     kind: TypeKind::Unknown,
-                };
-                self.states[id.0] = State::Done;
-            }
-        }
+                },
+            })
+            .collect()
     }
 
     /// Every `DW_TAG_variable` in the compilation units, with its C scope.
@@ -319,38 +317,45 @@ impl<'a, 'data> Builder<'a, 'data> {
         if let Some(&id) = self.ids.get(&key) {
             return id;
         }
-        let id = self.push(Type::void(), State::Pending);
+        let id = self.push(Slot::Pending);
         self.ids.insert(key, id);
-        self.queue.push((key, id));
+        self.queue.push(key);
         id
     }
 
-    fn push(&mut self, ty: Type, state: State) -> TypeId {
-        self.types.push(ty);
-        self.states.push(state);
-        TypeId(self.types.len() - 1)
+    fn push(&mut self, slot: Slot) -> TypeId {
+        self.slots.push(slot);
+        TypeId(self.slots.len() - 1)
+    }
+
+    /// A type that [`Self::build`] returned.
+    fn built(&self, id: TypeId) -> &Type {
+        match &self.slots[id.0] {
+            Slot::Ready(ty) => ty,
+            _ => unreachable!("type {id:?} used before it was built"),
+        }
     }
 
     fn build(&mut self, key: Key) -> Result<TypeId, SymbolsError> {
         let id = self.id(key);
-        match self.states[id.0] {
-            State::Done => return Ok(id),
-            State::Building => {
+        match &self.slots[id.0] {
+            Slot::Ready(_) => return Ok(id),
+            Slot::Failed(reason) => return Err(SymbolsError::Unsupported(reason.clone())),
+            Slot::Building => {
                 return Err(SymbolsError::CyclicType {
                     offset: self.section_offset(key),
                 });
             }
-            State::Pending => {}
+            Slot::Pending => {}
         }
-        self.states[id.0] = State::Building;
+        self.slots[id.0] = Slot::Building;
         match self.make(key) {
             Ok(ty) => {
-                self.types[id.0] = ty;
-                self.states[id.0] = State::Done;
+                self.slots[id.0] = Slot::Ready(ty);
                 Ok(id)
             }
             Err(err) => {
-                self.states[id.0] = State::Pending;
+                self.slots[id.0] = Slot::Failed(err.to_string());
                 Err(err)
             }
         }
@@ -388,7 +393,7 @@ impl<'a, 'data> Builder<'a, 'data> {
             | dw::DW_TAG_restrict_type => {
                 let inner = self.type_of(unit, &entry)?;
                 let name = ty.name;
-                ty = self.types[inner.0].clone();
+                ty = self.built(inner).clone();
                 match tag {
                     dw::DW_TAG_typedef => ty.name = name,
                     dw::DW_TAG_const_type => ty.qualifiers.is_const = true,
@@ -398,7 +403,7 @@ impl<'a, 'data> Builder<'a, 'data> {
             }
             _ if tag.0 >= DW_TAG_LO_USER => {
                 let inner = self.type_of(unit, &entry)?;
-                ty = self.types[inner.0].clone();
+                ty = self.built(inner).clone();
             }
             dw::DW_TAG_pointer_type => {
                 let target = match self.reference(unit, &entry)? {
@@ -415,8 +420,10 @@ impl<'a, 'data> Builder<'a, 'data> {
             dw::DW_TAG_structure_type | dw::DW_TAG_union_type => {
                 let mut fields = Vec::new();
                 for child in self.children(key)? {
-                    if child.tag() == dw::DW_TAG_member {
-                        fields.push(self.field(unit, &child)?);
+                    if child.tag() == dw::DW_TAG_member
+                        && let Some(field) = self.field(unit, &child)?
+                    {
+                        fields.push(field);
                     }
                 }
                 ty.kind = if tag == dw::DW_TAG_union_type {
@@ -437,19 +444,21 @@ impl<'a, 'data> Builder<'a, 'data> {
                     dims.push(None);
                 }
                 // Innermost dimension first, so a[i][j] is an array of arrays.
+                let overflow = SymbolsError::SizeOverflow {
+                    offset: self.section_offset(key),
+                };
                 for &len in dims[1..].iter().rev() {
-                    let size = len.unwrap_or(0) * self.types[elem.0].size;
-                    elem = self.push(
-                        Type {
-                            name: None,
-                            size,
-                            qualifiers: Qualifiers::default(),
-                            kind: TypeKind::Array { elem, len },
-                        },
-                        State::Done,
-                    );
+                    let Some(size) = array_size(len, self.built(elem).size) else {
+                        return Err(overflow);
+                    };
+                    elem = self.push(Slot::Ready(Type {
+                        name: None,
+                        size,
+                        qualifiers: Qualifiers::default(),
+                        kind: TypeKind::Array { elem, len },
+                    }));
                 }
-                ty.size = dims[0].unwrap_or(0) * self.types[elem.0].size;
+                ty.size = array_size(dims[0], self.built(elem).size).ok_or(overflow)?;
                 ty.kind = TypeKind::Array { elem, len: dims[0] };
             }
             dw::DW_TAG_enumeration_type => {
@@ -460,12 +469,27 @@ impl<'a, 'data> Builder<'a, 'data> {
                             name: self.name(unit, &child)?.unwrap_or_default(),
                             value: child
                                 .attr_value(dw::DW_AT_const_value)
-                                .and_then(|value| value.sdata_value())
-                                .unwrap_or(0),
+                                .map_or(0, constant_value),
                         });
                     }
                 }
-                ty.kind = TypeKind::Enum(enumerators);
+                // C++ and newer DWARF may name the underlying integer type.
+                let declared = match self.reference(unit, &entry)? {
+                    Some(key) => {
+                        let id = self.build(key)?;
+                        match self.built(id).kind {
+                            TypeKind::Base(encoding) => Some(encoding == Encoding::Signed),
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                };
+                let bits = u32::try_from(ty.size * u64::from(self.unit_bits)).unwrap_or(u32::MAX);
+                let signed = enum_signedness(declared, bits, &mut enumerators);
+                ty.kind = TypeKind::Enum {
+                    signed,
+                    enumerators,
+                };
             }
             dw::DW_TAG_subroutine_type => ty.kind = TypeKind::Function,
             dw::DW_TAG_unspecified_type => ty.kind = TypeKind::Void,
@@ -479,7 +503,9 @@ impl<'a, 'data> Builder<'a, 'data> {
         Ok(ty)
     }
 
-    fn field(&mut self, unit: usize, entry: &Entry<'data>) -> Result<Field, SymbolsError> {
+    /// A struct or union member. Zero-width bitfields only pad, so they are
+    /// dropped.
+    fn field(&mut self, unit: usize, entry: &Entry<'data>) -> Result<Option<Field>, SymbolsError> {
         let at = self.section_offset((unit, entry.offset()));
         let name = self.name(unit, entry)?.unwrap_or_default();
         let mut offset = match entry.attr_value(dw::DW_AT_data_member_location) {
@@ -495,18 +521,21 @@ impl<'a, 'data> Builder<'a, 'data> {
         let ty = self.type_of(unit, entry)?;
         let constant = |name| entry.attr_value(name).and_then(|value| value.udata_value());
         let Some(bit_size) = constant(dw::DW_AT_bit_size) else {
-            return Ok(Field {
+            return Ok(Some(Field {
                 name,
                 offset,
                 ty,
                 bits: None,
-            });
+            }));
         };
+        if bit_size == 0 {
+            return Ok(None);
+        }
         let unit_bits = u64::from(self.unit_bits);
-        let storage_units = constant(dw::DW_AT_byte_size).unwrap_or(self.types[ty.0].size);
+        let storage_units = constant(dw::DW_AT_byte_size).unwrap_or(self.built(ty).size);
         let storage_bits = storage_units * unit_bits;
-        if storage_bits == 0 {
-            return Err(SymbolsError::StraddlingBitfield { offset: at });
+        if storage_bits == 0 || storage_bits > 64 {
+            return Err(SymbolsError::BadBitfield { offset: at });
         }
         let lsb = if let Some(data_bit_offset) = constant(dw::DW_AT_data_bit_offset) {
             // DWARF 4: bits from the start of the aggregate. Normalised to
@@ -517,23 +546,25 @@ impl<'a, 'data> Builder<'a, 'data> {
         } else if let Some(bit_offset) = constant(dw::DW_AT_bit_offset) {
             // DWARF 2/3: bits from the most significant bit of the storage.
             storage_bits
-                .checked_sub(bit_offset + bit_size)
-                .ok_or(SymbolsError::StraddlingBitfield { offset: at })?
+                .checked_sub(bit_offset.saturating_add(bit_size))
+                .ok_or(SymbolsError::BadBitfield { offset: at })?
         } else {
             0
         };
         if lsb + bit_size > storage_bits {
-            return Err(SymbolsError::StraddlingBitfield { offset: at });
+            return Err(SymbolsError::BadBitfield { offset: at });
         }
-        Ok(Field {
+        // Both fit in 64 bits, checked above.
+        Ok(Some(Field {
             name,
             offset,
             ty,
             bits: Some(BitField {
                 offset: lsb as u32,
                 size: bit_size as u32,
+                storage: storage_units,
             }),
-        })
+        }))
     }
 
     /// The direct children of a type entry.
@@ -553,19 +584,51 @@ impl<'a, 'data> Builder<'a, 'data> {
 }
 
 /// Length of an array dimension: `DW_AT_count`, or `DW_AT_upper_bound` + 1
-/// (C arrays start at 0). `None` for flexible or unknown bounds.
+/// (C arrays start at 0). `None` for flexible, zero-length or unknown bounds.
 fn subrange_len(entry: &Entry<'_>) -> Option<u64> {
-    if let Some(count) = entry
-        .attr_value(dw::DW_AT_count)
-        .and_then(|value| value.udata_value())
-    {
-        return Some(count);
+    let len = match entry.attr_value(dw::DW_AT_count) {
+        Some(count) => count.udata_value(),
+        None => match entry.attr_value(dw::DW_AT_upper_bound)? {
+            AttributeValue::Sdata(value) => u64::try_from(value)
+                .ok()
+                .and_then(|value| value.checked_add(1)),
+            other => other.udata_value().and_then(|value| value.checked_add(1)),
+        },
+    };
+    len.filter(|&len| len > 0)
+}
+
+/// Units in an array; unknown lengths count as zero.
+fn array_size(len: Option<u64>, elem_size: u64) -> Option<u64> {
+    len.unwrap_or(0).checked_mul(elem_size)
+}
+
+/// An enumerator's value. `DW_FORM_sdata` is signed; the `dataN` forms are
+/// raw bits, read unsigned here and sign-corrected by [`enum_signedness`].
+fn constant_value(value: AttributeValue<Reader<'_>>) -> i128 {
+    match value {
+        AttributeValue::Sdata(value) => i128::from(value),
+        other => other.udata_value().map_or(0, i128::from),
     }
-    let upper = entry.attr_value(dw::DW_AT_upper_bound)?;
-    match upper {
-        AttributeValue::Sdata(value) => u64::try_from(value).ok().map(|value| value + 1),
-        other => other.udata_value().map(|value| value + 1),
+}
+
+/// Whether an enum of `bits` bits is signed. Without a declared type it is
+/// signed, as C makes enums `int`, unless a value only fits unsigned. With a
+/// declared signed type, raw values above its signed maximum are negative.
+fn enum_signedness(declared: Option<bool>, bits: u32, enumerators: &mut [Enumerator]) -> bool {
+    if bits == 0 || bits > 64 {
+        return declared.unwrap_or(true);
     }
+    let signed_max = (1i128 << (bits - 1)) - 1;
+    let signed = declared.unwrap_or_else(|| enumerators.iter().all(|e| e.value <= signed_max));
+    if signed {
+        for enumerator in enumerators {
+            if enumerator.value > signed_max && enumerator.value < 1i128 << bits {
+                enumerator.value -= 1i128 << bits;
+            }
+        }
+    }
+    signed
 }
 
 fn uleb128(bytes: &[u8]) -> u64 {
@@ -577,4 +640,52 @@ fn uleb128(bytes: &[u8]) -> u64 {
         }
     }
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enumerators(values: &[i128]) -> Vec<Enumerator> {
+        values
+            .iter()
+            .map(|&value| Enumerator {
+                name: String::new(),
+                value,
+            })
+            .collect()
+    }
+
+    fn values(enumerators: &[Enumerator]) -> Vec<i128> {
+        enumerators.iter().map(|e| e.value).collect()
+    }
+
+    #[test]
+    fn enum_signedness_follows_declared_type_then_values() {
+        // C default: int.
+        let mut small = enumerators(&[0, 1, 7]);
+        assert!(enum_signedness(None, 16, &mut small));
+        // A value that only fits unsigned makes the enum unsigned.
+        let mut wide = enumerators(&[0, 0xFFFF_FFFF]);
+        assert!(!enum_signedness(None, 32, &mut wide));
+        assert_eq!(values(&wide), [0, 0xFFFF_FFFF]);
+        // sdata negatives stay negative.
+        let mut negative = enumerators(&[-1, 3]);
+        assert!(enum_signedness(None, 16, &mut negative));
+        assert_eq!(values(&negative), [-1, 3]);
+        // A declared signed type turns raw dataN bits back into negatives.
+        let mut raw = enumerators(&[0xFFFF, 1]);
+        assert!(enum_signedness(Some(true), 16, &mut raw));
+        assert_eq!(values(&raw), [-1, 1]);
+        let mut unsigned = enumerators(&[0xFFFF]);
+        assert!(!enum_signedness(Some(false), 16, &mut unsigned));
+        assert_eq!(values(&unsigned), [0xFFFF]);
+    }
+
+    #[test]
+    fn subrange_lengths_reject_overflow() {
+        assert_eq!(array_size(Some(u64::MAX), 2), None);
+        assert_eq!(array_size(None, 2), Some(0));
+        assert_eq!(array_size(Some(3), 2), Some(6));
+    }
 }

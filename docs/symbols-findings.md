@@ -55,6 +55,13 @@ How these were checked:
   converted to an LSB offset; hardware writes and reads agree with DSLite.
   The DWARF 4 `DW_AT_data_bit_offset` form is handled but not yet seen from
   cl2000.
+- **Enums:** cl2000 records no underlying type (`DW_AT_type`) and writes
+  enumerator values with the sign-agnostic `DW_FORM_data1`/`data2`. An enum
+  is treated as signed, as C makes enums `int`, unless a value only fits
+  unsigned; a declared type, as C++ emits, takes precedence.
+- **Bitfield storage:** a bitfield is read and written through its own
+  storage size (`DW_AT_byte_size` on the member, else its declared type),
+  so a write touches only the units that hold it.
 - **Function-scope variables:** these include true statics and the locals
   of stackless cores (CLA). The latter have fixed addresses in an overlaid
   scratchpad: 63 of the 91 share an address with another. They are

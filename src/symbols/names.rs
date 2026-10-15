@@ -15,52 +15,41 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{Scope, Skipped, Variable};
+use super::{Scope, Variable};
 
-/// Fills in the qualified names of variables and skipped variables, which
-/// share one namespace.
-pub(super) fn qualify(variables: &mut [Variable], skipped: &mut [Skipped]) {
-    let (variable_names, skipped_names) = {
-        let scopes: Vec<&Scope> = variables
+/// Fills in [`Variable::qualified_name`] for every variable.
+pub(super) fn qualify(variables: &mut [Variable]) {
+    let names: Vec<String> = {
+        let files: HashSet<&str> = variables
             .iter()
-            .map(|variable| &variable.scope)
-            .chain(skipped.iter().map(|skipped| &skipped.scope))
+            .filter_map(|variable| variable.scope.file())
             .collect();
-        let labels = file_labels(
-            scopes
-                .iter()
-                .filter_map(|scope| scope.file())
-                .collect::<HashSet<_>>(),
-        );
+        let labels = file_labels(files);
         let mut functions: HashMap<&str, HashSet<&str>> = HashMap::new();
-        for scope in &scopes {
-            if let Scope::Function { file, function } = scope {
+        for variable in variables.iter() {
+            if let Scope::Function { file, function } = &variable.scope {
                 functions.entry(function).or_default().insert(file);
             }
         }
-        let qualify = |name: &str, scope: &Scope| match scope {
-            Scope::Global => name.to_owned(),
-            Scope::File { file } => format!("{}::{name}", labels[file.as_str()]),
-            Scope::Function { file, function } if functions[function.as_str()].len() > 1 => {
-                format!("{}::{function}::{name}", labels[file.as_str()])
-            }
-            Scope::Function { function, .. } => format!("{function}::{name}"),
-        };
-        let variable_names: Vec<String> = variables
+        variables
             .iter()
-            .map(|variable| qualify(&variable.name, &variable.scope))
-            .collect();
-        let skipped_names: Vec<String> = skipped
-            .iter()
-            .map(|skipped| qualify(&skipped.name, &skipped.scope))
-            .collect();
-        (variable_names, skipped_names)
+            .map(|variable| {
+                let name = &variable.name;
+                match &variable.scope {
+                    Scope::Global => name.clone(),
+                    Scope::File { file } => format!("{}::{name}", labels[file.as_str()]),
+                    Scope::Function { file, function }
+                        if functions[function.as_str()].len() > 1 =>
+                    {
+                        format!("{}::{function}::{name}", labels[file.as_str()])
+                    }
+                    Scope::Function { function, .. } => format!("{function}::{name}"),
+                }
+            })
+            .collect()
     };
-    for (variable, name) in variables.iter_mut().zip(variable_names) {
+    for (variable, name) in variables.iter_mut().zip(names) {
         variable.qualified_name = name;
-    }
-    for (skipped, name) in skipped.iter_mut().zip(skipped_names) {
-        skipped.qualified_name = name;
     }
 }
 
@@ -121,7 +110,7 @@ mod tests {
             qualified_name: String::new(),
             scope,
             address: 0,
-            ty: TypeId(0),
+            ty: Ok(TypeId(0)),
             overlaid: false,
         }
     }
@@ -150,7 +139,7 @@ mod tests {
             variable("calls", function("src/motor/control.c", "init")),
             variable("calls", function("src/pfc/control.c", "init")),
         ];
-        qualify(&mut variables, &mut []);
+        qualify(&mut variables);
         let names: Vec<&str> = variables
             .iter()
             .map(|v| v.qualified_name.as_str())

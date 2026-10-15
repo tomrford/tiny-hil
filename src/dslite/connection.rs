@@ -51,14 +51,18 @@ pub struct Connection {
 struct Shared {
     next_id: AtomicU64,
     state: Mutex<State>,
+    closed: watch::Sender<Option<Arc<str>>>,
 }
 
 #[derive(Debug)]
-struct State {
-    pending: HashMap<u64, Pending>,
-    events: Option<broadcast::Sender<Event>>,
-    /// Why the connection ended, once it has.
-    closed: Option<Arc<str>>,
+enum State {
+    Open {
+        pending: HashMap<u64, Pending>,
+        events: broadcast::Sender<Event>,
+    },
+    Closed {
+        reason: Arc<str>,
+    },
 }
 
 #[derive(Debug)]
@@ -91,18 +95,18 @@ impl Connection {
             .map_err(connect_error)?;
         let (sink, stream) = socket.split();
         let (events, _) = broadcast::channel(EVENT_BUFFER);
+        let (closed_tx, closed) = watch::channel(None);
         let shared = Arc::new(Shared {
             next_id: AtomicU64::new(0),
-            state: Mutex::new(State {
+            state: Mutex::new(State::Open {
                 pending: HashMap::new(),
-                events: Some(events),
-                closed: None,
+                events,
             }),
+            closed: closed_tx,
         });
         let (outgoing, requests) = mpsc::unbounded_channel();
-        let (closed_tx, closed) = watch::channel(None);
-        tokio::spawn(send(sink, requests));
-        tokio::spawn(receive(Arc::clone(&shared), stream, closed_tx));
+        tokio::spawn(send(Arc::clone(&shared), sink, requests));
+        tokio::spawn(receive(Arc::clone(&shared), stream));
         Ok(Self {
             shared,
             outgoing,
@@ -147,18 +151,17 @@ impl Connection {
             source,
         })?;
         let (reply, replied) = oneshot::channel();
-        {
-            let mut state = self.shared.state();
-            if let Some(reason) = &state.closed {
-                return Err(DsliteError::Closed(reason.to_string()));
+        match &mut *self.shared.state() {
+            State::Open { pending, .. } => {
+                pending.insert(
+                    id,
+                    Pending {
+                        command: command.to_owned(),
+                        reply,
+                    },
+                );
             }
-            state.pending.insert(
-                id,
-                Pending {
-                    command: command.to_owned(),
-                    reply,
-                },
-            );
+            State::Closed { reason } => return Err(DsliteError::Closed(reason.to_string())),
         }
         // Removes the pending entry if this future is dropped early.
         let _forget = Forget {
@@ -166,24 +169,28 @@ impl Connection {
             id,
         };
         if self.outgoing.send(Message::text(text)).is_err() {
-            return Err(self.closed_error());
+            return Err(self.shared.closed_error());
         }
-        replied.await.unwrap_or_else(|_| Err(self.closed_error()))
+        replied
+            .await
+            .unwrap_or_else(|_| Err(self.shared.closed_error()))
     }
 
     /// Events received from now on. A subscriber that falls more than
     /// [`EVENT_BUFFER`] events behind loses the oldest; the receiver reports
     /// closed when the connection ends.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
-        match &self.shared.state().events {
-            Some(events) => events.subscribe(),
-            None => broadcast::channel(1).1,
+        match &*self.shared.state() {
+            State::Open { events, .. } => events.subscribe(),
+            State::Closed { .. } => broadcast::channel(1).1,
         }
     }
 
     /// Waits until the connection ends and returns why.
     pub async fn closed(&self) -> Arc<str> {
         let mut closed = self.closed.clone();
+        // The sender lives in `Shared`, which this handle keeps alive, so the
+        // wait only ends once a reason is set.
         match closed.wait_for(Option::is_some).await {
             Ok(reason) => reason.clone().unwrap_or_else(|| Arc::from("closed")),
             Err(_) => Arc::from("closed"),
@@ -196,11 +203,6 @@ impl Connection {
         let _ = self.outgoing.send(Message::Close(None));
         self.closed().await;
     }
-
-    fn closed_error(&self) -> DsliteError {
-        let reason = self.shared.state().closed.clone();
-        DsliteError::Closed(reason.as_deref().unwrap_or("closed").to_owned())
-    }
 }
 
 struct Forget<'a> {
@@ -210,13 +212,50 @@ struct Forget<'a> {
 
 impl Drop for Forget<'_> {
     fn drop(&mut self) {
-        self.shared.state().pending.remove(&self.id);
+        if let State::Open { pending, .. } = &mut *self.shared.state() {
+            pending.remove(&self.id);
+        }
     }
 }
 
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ends the connection, once: fails outstanding calls, ends
+    /// subscriptions and wakes [`Connection::closed`]. Both I/O tasks call
+    /// it; the first reason wins.
+    fn shutdown(&self, reason: String) {
+        let reason: Arc<str> = Arc::from(reason);
+        let (pending, events) = {
+            let mut state = self.state();
+            if matches!(*state, State::Closed { .. }) {
+                return;
+            }
+            let closed = State::Closed {
+                reason: Arc::clone(&reason),
+            };
+            match std::mem::replace(&mut *state, closed) {
+                State::Open { pending, events } => (pending, events),
+                State::Closed { .. } => unreachable!("checked above"),
+            }
+        };
+        // Dropping the sender ends every subscription.
+        drop(events);
+        for (_, pending) in pending {
+            let _ = pending
+                .reply
+                .send(Err(DsliteError::Closed(reason.to_string())));
+        }
+        self.closed.send_replace(Some(reason));
+    }
+
+    fn closed_error(&self) -> DsliteError {
+        match &*self.state() {
+            State::Closed { reason } => DsliteError::Closed(reason.to_string()),
+            State::Open { .. } => DsliteError::Closed("closed".to_owned()),
+        }
     }
 
     fn dispatch(&self, text: &str) {
@@ -230,7 +269,7 @@ impl Shared {
         } else if let Some(id) = message.get("error").and_then(Value::as_u64) {
             self.complete(id, Err(data));
         } else if let Some(Value::String(name)) = message.remove("event")
-            && let Some(events) = &self.state().events
+            && let State::Open { events, .. } = &*self.state()
         {
             // No subscribers is not an error.
             let _ = events.send(Event { name, data });
@@ -239,7 +278,11 @@ impl Shared {
 
     /// Hands a reply to its caller, unless the caller gave up on it.
     fn complete(&self, id: u64, outcome: Result<Value, Value>) {
-        let Some(pending) = self.state().pending.remove(&id) else {
+        let pending = match &mut *self.state() {
+            State::Open { pending, .. } => pending.remove(&id),
+            State::Closed { .. } => None,
+        };
+        let Some(pending) = pending else {
             return;
         };
         let result = outcome.map_err(|data| DsliteError::Command {
@@ -256,12 +299,17 @@ impl Shared {
 }
 
 async fn send(
+    shared: Arc<Shared>,
     mut sink: SplitSink<Socket, Message>,
     mut requests: mpsc::UnboundedReceiver<Message>,
 ) {
     while let Some(message) = requests.recv().await {
         let close = matches!(message, Message::Close(_));
-        if sink.send(message).await.is_err() || close {
+        if let Err(err) = sink.send(message).await {
+            return shared.shutdown(format!("sending to DSLite: {err}"));
+        }
+        if close {
+            // The reader ends once DSLite answers the close.
             return;
         }
     }
@@ -269,11 +317,7 @@ async fn send(
     let _ = sink.close().await;
 }
 
-async fn receive(
-    shared: Arc<Shared>,
-    mut stream: SplitStream<Socket>,
-    closed: watch::Sender<Option<Arc<str>>>,
-) {
+async fn receive(shared: Arc<Shared>, mut stream: SplitStream<Socket>) {
     let reason = loop {
         match stream.next().await {
             Some(Ok(Message::Text(text))) => shared.dispatch(text.as_str()),
@@ -292,20 +336,7 @@ async fn receive(
             Some(Err(err)) => break err.to_string(),
         }
     };
-    let reason: Arc<str> = Arc::from(reason);
-    let pending = {
-        let mut state = shared.state();
-        state.closed = Some(Arc::clone(&reason));
-        // Dropping the sender ends every subscription.
-        state.events = None;
-        std::mem::take(&mut state.pending)
-    };
-    for (_, pending) in pending {
-        let _ = pending
-            .reply
-            .send(Err(DsliteError::Closed(reason.to_string())));
-    }
-    let _ = closed.send(Some(reason));
+    shared.shutdown(reason);
 }
 
 /// DSLite sends integers that do not fit a JSON double as `"!bi:<decimal>"`

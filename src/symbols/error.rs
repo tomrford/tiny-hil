@@ -35,8 +35,15 @@ pub enum SymbolsError {
     #[error("unresolvable type reference at {offset:#x}")]
     BadTypeRef { offset: usize },
 
-    #[error("bitfield at {offset:#x} straddles its storage unit")]
-    StraddlingBitfield { offset: usize },
+    #[error("bitfield at {offset:#x} does not fit its storage unit")]
+    BadBitfield { offset: usize },
+
+    #[error("type at {offset:#x} is too large")]
+    SizeOverflow { offset: usize },
+
+    /// A type that failed before, cached by the reader.
+    #[error("{0}")]
+    Unsupported(String),
 
     #[error("invalid path {path:?}: {reason}")]
     BadPath { path: String, reason: &'static str },
@@ -73,6 +80,9 @@ pub enum SymbolsError {
     #[error("{path}: index {index} out of range [0,{len})")]
     IndexOutOfRange { path: String, index: u64, len: u64 },
 
+    #[error("{path}: address overflows")]
+    AddressOverflow { path: String },
+
     #[error("{path}: {ty} is not a scalar")]
     NotScalar { path: String, ty: String },
 
@@ -104,7 +114,4 @@ pub enum SymbolsError {
         ty: String,
         value: String,
     },
-
-    #[error("{path}: bitfield write needs the current {units} storage units")]
-    NeedCurrent { path: String, units: usize },
 }

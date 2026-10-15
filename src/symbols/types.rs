@@ -29,7 +29,13 @@ pub struct Qualifiers {
 pub enum TypeKind {
     Void,
     Base(Encoding),
-    Enum(Vec<Enumerator>),
+    /// C leaves an enum's integer type to the compiler. TI's DWARF does not
+    /// record it, so `signed` comes from `DW_AT_type` when present and from
+    /// the enumerator values otherwise.
+    Enum {
+        signed: bool,
+        enumerators: Vec<Enumerator>,
+    },
     Pointer(TypeId),
     /// Multi-dimensional arrays are arrays of arrays. `len` is `None` for
     /// flexible or unknown bounds.
@@ -57,7 +63,8 @@ pub enum Encoding {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Enumerator {
     pub name: String,
-    pub value: i64,
+    /// Wide enough for any 64-bit enum, signed or unsigned.
+    pub value: i128,
 }
 
 /// A struct or union member.
@@ -70,13 +77,17 @@ pub struct Field {
     pub bits: Option<BitField>,
 }
 
-/// Position of a bitfield inside its storage unit: the `ty.size` units at the
-/// field's offset, assembled little-endian.
+/// A bitfield: a bit range inside the storage units at the field's offset,
+/// assembled little-endian. The storage size comes from DWARF and may differ
+/// from the size of the field's declared type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BitField {
-    /// From the least significant bit.
+    /// From the least significant bit of the storage.
     pub offset: u32,
+    /// Non-zero; `offset + size` fits within the storage.
     pub size: u32,
+    /// Addressable units.
+    pub storage: u64,
 }
 
 impl Type {
@@ -84,7 +95,7 @@ impl Type {
     pub fn is_scalar(&self) -> bool {
         matches!(
             self.kind,
-            TypeKind::Base(_) | TypeKind::Enum(_) | TypeKind::Pointer(_)
+            TypeKind::Base(_) | TypeKind::Enum { .. } | TypeKind::Pointer(_)
         )
     }
 
@@ -136,7 +147,7 @@ impl Image {
             (kind, None) => out.push_str(match kind {
                 TypeKind::Void => "void",
                 TypeKind::Base(_) => "base",
-                TypeKind::Enum(_) => "enum",
+                TypeKind::Enum { .. } => "enum",
                 TypeKind::Struct(_) => "struct",
                 TypeKind::Union(_) => "union",
                 TypeKind::Function => "function",

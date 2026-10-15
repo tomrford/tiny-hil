@@ -23,16 +23,15 @@ use std::path::Path as FsPath;
 pub use error::SymbolsError;
 pub use path::{Path, Root, Step};
 pub use types::{BitField, Encoding, Enumerator, Field, Qualifiers, Type, TypeId, TypeKind};
-pub use value::Value;
+pub use value::{Repr, Scalar, Value, Write};
 
 /// The variables and types of one executable.
 #[derive(Debug)]
 pub struct Image {
     /// Width of an addressable unit: 16 on C28x, otherwise 8.
     pub unit_bits: u32,
-    /// Sorted by address, then qualified name.
+    /// Every fixed-address variable, sorted by address, then qualified name.
     pub variables: Vec<Variable>,
-    pub skipped: Vec<Skipped>,
     types: Vec<Type>,
 }
 
@@ -45,7 +44,10 @@ pub struct Variable {
     pub qualified_name: String,
     pub scope: Scope,
     pub address: u64,
-    pub ty: TypeId,
+    /// `Err` holds why the type could not be modelled. Such variables still
+    /// take part in name resolution, so a name always means the same
+    /// variable.
+    pub ty: Result<TypeId, String>,
     /// A function-scope variable sharing its address with another. Compilers
     /// place the locals of stackless cores (such as the C2000 CLA) in an
     /// overlaid scratchpad, so the value only means something while that
@@ -69,15 +71,6 @@ impl Scope {
             Self::File { file } | Self::Function { file, .. } => Some(file),
         }
     }
-}
-
-/// A fixed-address variable whose type could not be modelled.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Skipped {
-    pub name: String,
-    pub qualified_name: String,
-    pub scope: Scope,
-    pub reason: String,
 }
 
 /// A resolved path.
@@ -135,17 +128,7 @@ impl Image {
         }
         match matches.as_slice() {
             [variable] => Ok(variable),
-            [] => Err(
-                match self.skipped.iter().find(|skipped| {
-                    skipped.name == root.name && names::owners_match(&skipped.scope, &root.owners)
-                }) {
-                    Some(skipped) => SymbolsError::Skipped {
-                        name: skipped.qualified_name.clone(),
-                        reason: skipped.reason.clone(),
-                    },
-                    None => SymbolsError::NoVariable(root.to_string()),
-                },
-            ),
+            [] => Err(SymbolsError::NoVariable(root.to_string())),
             candidates => Err(SymbolsError::Ambiguous {
                 name: root.to_string(),
                 candidates: candidates
@@ -157,13 +140,26 @@ impl Image {
     }
 
     /// Resolves a C path such as `block.cal[2].gain` or `tick::calls`.
+    ///
+    /// Indexing an array of unknown length (a flexible array member) is not
+    /// bounds-checked, as in C.
     pub fn lookup(&self, path: &str) -> Result<Location, SymbolsError> {
         let parsed: Path = path.parse()?;
         let variable = self.find(&parsed.root)?;
+        let ty = variable
+            .ty
+            .clone()
+            .map_err(|reason| SymbolsError::Skipped {
+                name: variable.qualified_name.clone(),
+                reason,
+            })?;
+        let overflow = || SymbolsError::AddressOverflow {
+            path: path.to_owned(),
+        };
         let mut location = Location {
             path: path.to_owned(),
             address: variable.address,
-            ty: variable.ty,
+            ty,
             bits: None,
         };
         for step in &parsed.steps {
@@ -189,7 +185,10 @@ impl Image {
                                 ty: self.type_name(location.ty),
                                 field: name.clone(),
                             })?;
-                    location.address += field.offset;
+                    location.address = location
+                        .address
+                        .checked_add(field.offset)
+                        .ok_or_else(overflow)?;
                     location.ty = field.ty;
                     location.bits = field.bits;
                 }
@@ -209,7 +208,10 @@ impl Image {
                             len,
                         });
                     }
-                    location.address += index * self.ty(elem).size;
+                    location.address = index
+                        .checked_mul(self.ty(elem).size)
+                        .and_then(|offset| location.address.checked_add(offset))
+                        .ok_or_else(overflow)?;
                     location.ty = elem;
                 }
             }
@@ -254,8 +256,95 @@ impl Image {
                     );
                 }
             }
-            TypeKind::Base(_) | TypeKind::Enum(_) | TypeKind::Pointer(_) => leaves.push(location),
+            TypeKind::Base(_) | TypeKind::Enum { .. } | TypeKind::Pointer(_) => {
+                leaves.push(location)
+            }
             TypeKind::Void | TypeKind::Function | TypeKind::Unknown => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn variable(name: &str, scope: Scope, ty: Result<TypeId, String>) -> Variable {
+        Variable {
+            name: name.to_owned(),
+            qualified_name: String::new(),
+            scope,
+            address: 0x100,
+            ty,
+            overlaid: false,
+        }
+    }
+
+    fn image(variables: Vec<Variable>, types: Vec<Type>) -> Image {
+        let mut variables = variables;
+        names::qualify(&mut variables);
+        Image {
+            unit_bits: 16,
+            variables,
+            types,
+        }
+    }
+
+    fn base(size: u64) -> Type {
+        Type {
+            name: Some("u16".to_owned()),
+            size,
+            qualifiers: Qualifiers::default(),
+            kind: TypeKind::Base(Encoding::Unsigned),
+        }
+    }
+
+    #[test]
+    fn unsupported_variables_keep_their_names() {
+        let image = image(
+            vec![
+                variable(
+                    "shared",
+                    Scope::Global,
+                    Err("unsupported DWARF tag".to_owned()),
+                ),
+                variable(
+                    "shared",
+                    Scope::Function {
+                        file: "a.c".to_owned(),
+                        function: "f".to_owned(),
+                    },
+                    Ok(TypeId(0)),
+                ),
+            ],
+            vec![base(1)],
+        );
+        // The unqualified name means the global, even though it cannot be used.
+        let err = image.lookup("shared").expect_err("global is unsupported");
+        assert!(
+            matches!(err, SymbolsError::Skipped { ref name, .. } if name == "shared"),
+            "{err}"
+        );
+        assert!(image.lookup("f::shared").is_ok());
+    }
+
+    #[test]
+    fn unknown_lengths_index_without_overflow() {
+        let flexible = Type {
+            name: None,
+            size: 0,
+            qualifiers: Qualifiers::default(),
+            kind: TypeKind::Array {
+                elem: TypeId(0),
+                len: None,
+            },
+        };
+        let image = image(
+            vec![variable("buf", Scope::Global, Ok(TypeId(1)))],
+            vec![base(1), flexible],
+        );
+        assert_eq!(image.lookup("buf[5]").unwrap().address, 0x105);
+        let err = image.lookup("buf[18446744073709551615]").unwrap_err();
+        assert!(matches!(err, SymbolsError::AddressOverflow { .. }), "{err}");
+        assert!(image.leaves("buf").unwrap().is_empty());
     }
 }

@@ -30,6 +30,10 @@ real; only the inputs the user chooses to override change.
   variant, not in tiny-hil.
 - **Scripts are shell scripts.** Tests are bash or PowerShell against a CLI
   with `--json` output, plus a blocking `wait` for conditions.
+- **One image per daemon.** The `.out` and `.ccxml` given to `up` are fixed
+  until `down`, so every name means the same variable for the daemon's
+  lifetime and resolved locations never go stale. `flash` reprograms that
+  same image; a rebuilt image or another target means `down`, then `up`.
 - **Self-contained per project.** Everything is configured by an optional
   `tiny-hil.toml` in the project. There is no user-level config.
 

@@ -20,6 +20,17 @@ Rough working list for early development.
       `src/symbols/dump.rs`, `examples/layout.rs`, `testdata/fixture.layout`
       and the `layout_matches_reference` test.
 
+## Symbols
+
+- [ ] Same-named statics in different blocks of one function: qualify with
+      TI's linker suffix (`tick::calls$2`, from attribute 0x2001), which is
+      also what the map file shows.
+- [ ] C++ (cl2000 supports a subset): namespaces are ignored by the scope
+      walk, static class members are defined through `DW_AT_specification`
+      without a name (currently dropped), and `DW_AT_linkage_name` is unused.
+      Enums already work the same as C.
+- [ ] Accept enumerator names in `set` and show them in `get`.
+
 ## Hardware questions
 
 - [ ] Are 32-bit accesses (`bitSize` 32) atomic while running, so `float`

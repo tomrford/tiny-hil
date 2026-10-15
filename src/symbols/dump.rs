@@ -18,6 +18,9 @@ impl Image {
     pub fn dump(&self) -> String {
         let mut out = String::new();
         for variable in &self.variables {
+            let Ok(ty) = variable.ty else {
+                continue;
+            };
             let scope = match variable.scope {
                 Scope::Global => "global",
                 Scope::File { .. } => "file",
@@ -28,7 +31,7 @@ impl Image {
                 out,
                 "var {name}\t{scope}\t{:#x}\t{}",
                 variable.address,
-                self.ty(variable.ty).size
+                self.ty(ty).size
             );
             out.push_str(if variable.overlaid {
                 "\toverlaid\n"
@@ -41,7 +44,7 @@ impl Image {
             let root = Location {
                 path: name,
                 address: variable.address,
-                ty: variable.ty,
+                ty,
                 bits: None,
             };
             self.walk(root, &mut leaves);
@@ -52,7 +55,7 @@ impl Image {
                     TypeKind::Base(Encoding::Signed) => "signed",
                     TypeKind::Base(Encoding::Float) => "float",
                     TypeKind::Base(Encoding::Bool) => "bool",
-                    TypeKind::Enum(_) => "enum",
+                    TypeKind::Enum { .. } => "enum",
                     _ => "pointer",
                 };
                 let (bit_offset, bit_size) =
@@ -64,8 +67,10 @@ impl Image {
                 );
             }
         }
-        for skipped in &self.skipped {
-            let _ = writeln!(out, "skip {}", skipped.qualified_name);
+        for variable in &self.variables {
+            if variable.ty.is_err() {
+                let _ = writeln!(out, "skip {}", variable.qualified_name);
+            }
         }
         out
     }

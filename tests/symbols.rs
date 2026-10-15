@@ -3,7 +3,7 @@
 //! must give the same answers. Expected offsets follow C28x layout: 16-bit
 //! units, 32-bit values aligned to even addresses.
 
-use tiny_hil::symbols::{Encoding, Image, Location, Scope, SymbolsError, TypeKind, Value};
+use tiny_hil::symbols::{Encoding, Image, Repr, Scalar, Scope, TypeKind, Value};
 
 const FIXTURES: [&str; 2] = ["testdata/fixture-dwarf3.out", "testdata/fixture-dwarf4.out"];
 
@@ -14,9 +14,15 @@ fn each_fixture(check: impl Fn(&Image)) {
     }
 }
 
-fn lookup(image: &Image, path: &str) -> Location {
+fn lookup(image: &Image, path: &str) -> tiny_hil::symbols::Location {
     image
         .lookup(path)
+        .unwrap_or_else(|err| panic!("{path}: {err}"))
+}
+
+fn scalar(image: &Image, path: &str) -> Scalar {
+    image
+        .scalar(&lookup(image, path))
         .unwrap_or_else(|err| panic!("{path}: {err}"))
 }
 
@@ -32,7 +38,8 @@ fn layout_matches_reference() {
 fn variables_have_scopes() {
     each_fixture(|image| {
         assert_eq!(image.unit_bits, 16);
-        assert!(image.skipped.is_empty(), "{:?}", image.skipped);
+        let unsupported: Vec<_> = image.variables.iter().filter(|v| v.ty.is_err()).collect();
+        assert!(unsupported.is_empty(), "{unsupported:?}");
         for (name, scope) in [
             ("g_block", Scope::Global),
             ("g_shared", Scope::Global),
@@ -81,7 +88,11 @@ fn types_keep_names_and_qualifiers() {
             assert_eq!(image.type_name(lookup(image, path).ty), name, "{path}");
         }
         let mode = image.ty(lookup(image, "g_block.mode").ty);
-        let TypeKind::Enum(enumerators) = &mode.kind else {
+        let TypeKind::Enum {
+            signed: true,
+            enumerators,
+        } = &mode.kind
+        else {
             panic!("mode is {mode:?}");
         };
         let values: Vec<_> = enumerators
@@ -119,80 +130,72 @@ fn lookup_errors_explain() {
 fn values_round_trip() {
     each_fixture(|image| {
         // C28x stores the low 16-bit word first.
-        let gain = lookup(image, "g_block.cal[0].gain");
-        let units = image.encode(&gain, Value::Float(1.5), None).unwrap();
-        assert_eq!(units, [0x0000, 0x3FC0]);
-        assert_eq!(image.decode(&gain, &units).unwrap(), Value::Float(1.5));
+        let gain = scalar(image, "g_block.cal[0].gain");
+        assert_eq!((gain.units, gain.repr), (2, Repr::Float32));
+        let write = gain.encode(Value::Float(1.5)).unwrap();
+        assert_eq!(write.units, [0x0000, 0x3FC0]);
+        assert!(!write.is_partial());
+        assert_eq!(gain.decode(&write.units).unwrap(), Value::Float(1.5));
 
-        let delta = lookup(image, "g_block.delta");
-        assert_eq!(image.decode(&delta, &[0xFFFE]).unwrap(), Value::Int(-2));
-        assert_eq!(
-            image.encode(&delta, Value::Int(-2), None).unwrap(),
-            [0xFFFE]
-        );
+        let delta = scalar(image, "g_block.delta");
+        assert_eq!(delta.decode(&[0xFFFE]).unwrap(), Value::Int(-2));
+        assert_eq!(delta.encode(Value::Int(-2)).unwrap().units, [0xFFFE]);
 
-        let stamp = lookup(image, "g_block.stamp");
-        let units = image
-            .encode(&stamp, Value::Uint(0x1122_3344_5566_7788), None)
-            .unwrap();
-        assert_eq!(units, [0x7788, 0x5566, 0x3344, 0x1122]);
+        let stamp = scalar(image, "g_block.stamp");
+        let write = stamp.encode(Value::Uint(0x1122_3344_5566_7788)).unwrap();
+        assert_eq!(write.units, [0x7788, 0x5566, 0x3344, 0x1122]);
 
-        let mid = lookup(image, "g_block.bits.mid");
-        let units = image.encode(&mid, Value::Int(31), Some(&[0x8007])).unwrap();
-        assert_eq!(units, [0x80FF]);
-        assert_eq!(image.decode(&mid, &units).unwrap(), Value::Uint(31));
-        assert!(matches!(
-            image.encode(&mid, Value::Int(1), None),
-            Err(SymbolsError::NeedCurrent { .. })
-        ));
+        // Bitfields only own their bits: neighbours survive the merge.
+        let mid = scalar(image, "g_block.bits.mid");
+        assert_eq!((mid.units, mid.repr), (1, Repr::Unsigned(5)));
+        let write = mid.encode(Value::Int(31)).unwrap();
+        assert!(write.is_partial());
+        let merged = write.apply(&[0x8007]).unwrap();
+        assert_eq!(merged, [0x80FF]);
+        assert_eq!(mid.decode(&merged).unwrap(), Value::Uint(31));
 
-        let mode = lookup(image, "g_block.mode");
-        assert_eq!(image.decode(&mode, &[7]).unwrap(), Value::Int(7));
-        let count = lookup(image, "g_block.count");
-        assert_eq!(image.encode(&count, Value::Bool(true), None).unwrap(), [1]);
+        let mode = scalar(image, "g_block.mode");
+        assert_eq!(mode.decode(&[7]).unwrap(), Value::Int(7));
+        let count = scalar(image, "g_block.count");
+        assert_eq!(count.encode(Value::Bool(true)).unwrap().units, [1]);
     });
 }
 
 #[test]
 fn encode_rejects_values_that_do_not_fit() {
     each_fixture(|image| {
-        let count = lookup(image, "g_block.count"); // u16
-        let delta = lookup(image, "g_block.delta"); // i16
-        let mid = lookup(image, "g_block.bits.mid"); // 5-bit unsigned
-        let gain = lookup(image, "g_block.cal[0].gain"); // f32
-        let current = Some(&[0][..]);
-        for (location, value, current) in [
-            (&count, Value::Uint(65_535), None),
-            (&count, Value::Float(3.0), None),
-            (&delta, Value::Int(-32_768), None),
-            (&delta, Value::Int(32_767), None),
-            (&mid, Value::Uint(31), current),
-            (&gain, Value::Int(3), None),
+        let count = scalar(image, "g_block.count"); // u16
+        let delta = scalar(image, "g_block.delta"); // i16
+        let mid = scalar(image, "g_block.bits.mid"); // 5-bit unsigned
+        let gain = scalar(image, "g_block.cal[0].gain"); // f32
+        for (scalar, value) in [
+            (&count, Value::Uint(65_535)),
+            (&count, Value::Float(3.0)),
+            (&delta, Value::Int(-32_768)),
+            (&delta, Value::Int(32_767)),
+            (&mid, Value::Uint(31)),
+            (&gain, Value::Int(3)),
         ] {
-            image
-                .encode(location, value, current)
-                .unwrap_or_else(|err| panic!("{} = {value}: {err}", location.path));
+            scalar
+                .encode(value)
+                .unwrap_or_else(|err| panic!("{} = {value}: {err}", scalar.path));
         }
-        for (location, value, current, want) in [
-            (&count, Value::Uint(65_536), None, "out of range"),
-            (&count, Value::Int(-1), None, "out of range"),
-            (&count, Value::Float(1.5), None, "not an integer"),
-            (&delta, Value::Int(-32_769), None, "out of range"),
-            (&delta, Value::Uint(32_768), None, "out of range"),
-            (&mid, Value::Uint(32), current, "out of range"),
-            (&gain, Value::Float(1e39), None, "out of range"),
-            (&gain, Value::Bool(true), None, "cannot store"),
+        for (scalar, value, want) in [
+            (&count, Value::Uint(65_536), "out of range"),
+            (&count, Value::Int(-1), "out of range"),
+            (&count, Value::Float(1.5), "not an integer"),
+            (&delta, Value::Int(-32_769), "out of range"),
+            (&delta, Value::Uint(32_768), "out of range"),
+            (&mid, Value::Uint(32), "out of range"),
+            (&gain, Value::Float(1e39), "out of range"),
+            (&gain, Value::Bool(true), "cannot store"),
         ] {
-            let err = image
-                .encode(location, value, current)
-                .expect_err(&location.path)
-                .to_string();
-            assert!(err.contains(want), "{} = {value}: {err}", location.path);
+            let err = scalar.encode(value).expect_err(&scalar.path).to_string();
+            assert!(err.contains(want), "{} = {value}: {err}", scalar.path);
         }
-        let block = lookup(image, "g_block");
         let err = image
-            .decode(&block, &[0])
-            .expect_err("struct decode")
+            .scalar(&lookup(image, "g_block"))
+            .expect_err("struct scalar")
             .to_string();
         assert!(err.contains("not a scalar"), "{err}");
     });
