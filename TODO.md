@@ -13,7 +13,7 @@ Rough working list for early development.
 - [ ] Extend the fixture (needs cl2000): a self-referential struct, a
       flexible array member, same-named function statics, overlaid CLA
       locals, a signed bitfield.
-- [ ] `dslite` on `tokio`/`tokio-tungstenite`, tested against a fake server.
+- [x] `dslite` on `tokio`/`tokio-tungstenite`, tested against a fake server.
 - [ ] Port `symcheck` and the hardware benchmark; rerun on the F280049C.
 - [ ] Delete `go/` once the above match.
 - [ ] After production parity, delete the parity tooling:

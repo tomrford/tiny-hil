@@ -1,0 +1,363 @@
+//! One websocket to DSLite, with pipelined calls.
+//!
+//! A writer task sends requests as callers make them and a reader task
+//! matches replies to callers by id, so concurrent calls overlap on the
+//! wire. While a target runs, one memory access has several milliseconds of
+//! latency but pipelined accesses complete about every millisecond.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::net::TcpStream;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+use super::DsliteError;
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Arguments for a command that takes none: serialises as `[]`.
+pub const NO_ARGS: [(); 0] = [];
+
+/// Events buffered per subscriber before the slowest one starts losing them.
+const EVENT_BUFFER: usize = 64;
+
+/// An unsolicited message, such as `targetState.changed` or `gelOutput`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    pub name: String,
+    pub data: Value,
+}
+
+/// A connection to the DSLite root module or to one core. Clones share the
+/// connection; calls from any clone are pipelined.
+#[derive(Clone, Debug)]
+pub struct Connection {
+    shared: Arc<Shared>,
+    outgoing: mpsc::UnboundedSender<Message>,
+    closed: watch::Receiver<Option<Arc<str>>>,
+}
+
+#[derive(Debug)]
+struct Shared {
+    next_id: AtomicU64,
+    state: Mutex<State>,
+}
+
+#[derive(Debug)]
+struct State {
+    pending: HashMap<u64, Pending>,
+    events: Option<broadcast::Sender<Event>>,
+    /// Why the connection ended, once it has.
+    closed: Option<Arc<str>>,
+}
+
+#[derive(Debug)]
+struct Pending {
+    command: String,
+    reply: oneshot::Sender<Result<Value, DsliteError>>,
+}
+
+impl Connection {
+    /// Connects to a DSLite module on `port`. The root module has no
+    /// subprotocol; cores use the one returned by `createSubModule`.
+    pub async fn connect(port: u16, subprotocol: Option<&str>) -> Result<Self, DsliteError> {
+        let connect_error = |source| DsliteError::Connect {
+            port,
+            source: Box::new(source),
+        };
+        let mut request = format!("ws://127.0.0.1:{port}")
+            .into_client_request()
+            .map_err(connect_error)?;
+        if let Some(subprotocol) = subprotocol {
+            let value = HeaderValue::from_str(subprotocol)
+                .map_err(|_| DsliteError::Subprotocol(subprotocol.to_owned()))?;
+            request
+                .headers_mut()
+                .insert("Sec-WebSocket-Protocol", value);
+        }
+        // Nagle's algorithm would hold back small pipelined requests.
+        let (socket, _) = tokio_tungstenite::connect_async_with_config(request, None, true)
+            .await
+            .map_err(connect_error)?;
+        let (sink, stream) = socket.split();
+        let (events, _) = broadcast::channel(EVENT_BUFFER);
+        let shared = Arc::new(Shared {
+            next_id: AtomicU64::new(0),
+            state: Mutex::new(State {
+                pending: HashMap::new(),
+                events: Some(events),
+                closed: None,
+            }),
+        });
+        let (outgoing, requests) = mpsc::unbounded_channel();
+        let (closed_tx, closed) = watch::channel(None);
+        tokio::spawn(send(sink, requests));
+        tokio::spawn(receive(Arc::clone(&shared), stream, closed_tx));
+        Ok(Self {
+            shared,
+            outgoing,
+            closed,
+        })
+    }
+
+    /// Sends a command and decodes its reply data. `args` must serialise to
+    /// a JSON array: a tuple such as `(address, count)`, or [`NO_ARGS`].
+    /// Use `serde::de::IgnoredAny` for replies without useful data.
+    ///
+    /// Dropping the future abandons the reply, but DSLite still executes a
+    /// command that was already sent.
+    pub async fn call<T: DeserializeOwned>(
+        &self,
+        command: &str,
+        args: impl Serialize,
+    ) -> Result<T, DsliteError> {
+        let data = self.call_value(command, args).await?;
+        T::deserialize(&data).map_err(|source| DsliteError::Decode {
+            command: command.to_owned(),
+            data: truncate(&data.to_string(), 200),
+            source,
+        })
+    }
+
+    async fn call_value(&self, command: &str, args: impl Serialize) -> Result<Value, DsliteError> {
+        #[derive(Serialize)]
+        struct Request<'a, A> {
+            id: u64,
+            command: &'a str,
+            data: A,
+        }
+        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let text = serde_json::to_string(&Request {
+            id,
+            command,
+            data: args,
+        })
+        .map_err(|source| DsliteError::Encode {
+            command: command.to_owned(),
+            source,
+        })?;
+        let (reply, replied) = oneshot::channel();
+        {
+            let mut state = self.shared.state();
+            if let Some(reason) = &state.closed {
+                return Err(DsliteError::Closed(reason.to_string()));
+            }
+            state.pending.insert(
+                id,
+                Pending {
+                    command: command.to_owned(),
+                    reply,
+                },
+            );
+        }
+        // Removes the pending entry if this future is dropped early.
+        let _forget = Forget {
+            shared: &self.shared,
+            id,
+        };
+        if self.outgoing.send(Message::text(text)).is_err() {
+            return Err(self.closed_error());
+        }
+        replied.await.unwrap_or_else(|_| Err(self.closed_error()))
+    }
+
+    /// Events received from now on. A subscriber that falls more than
+    /// [`EVENT_BUFFER`] events behind loses the oldest; the receiver reports
+    /// closed when the connection ends.
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        match &self.shared.state().events {
+            Some(events) => events.subscribe(),
+            None => broadcast::channel(1).1,
+        }
+    }
+
+    /// Waits until the connection ends and returns why.
+    pub async fn closed(&self) -> Arc<str> {
+        let mut closed = self.closed.clone();
+        match closed.wait_for(Option::is_some).await {
+            Ok(reason) => reason.clone().unwrap_or_else(|| Arc::from("closed")),
+            Err(_) => Arc::from("closed"),
+        }
+    }
+
+    /// Closes the connection for every clone and waits until it has ended.
+    /// Outstanding calls fail with [`DsliteError::Closed`].
+    pub async fn close(&self) {
+        let _ = self.outgoing.send(Message::Close(None));
+        self.closed().await;
+    }
+
+    fn closed_error(&self) -> DsliteError {
+        let reason = self.shared.state().closed.clone();
+        DsliteError::Closed(reason.as_deref().unwrap_or("closed").to_owned())
+    }
+}
+
+struct Forget<'a> {
+    shared: &'a Shared,
+    id: u64,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        self.shared.state().pending.remove(&self.id);
+    }
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn dispatch(&self, text: &str) {
+        let Ok(Value::Object(mut message)) = serde_json::from_str::<Value>(text) else {
+            return;
+        };
+        let mut data = message.remove("data").unwrap_or(Value::Null);
+        revive_big_ints(&mut data);
+        if let Some(id) = message.get("response").and_then(Value::as_u64) {
+            self.complete(id, Ok(data));
+        } else if let Some(id) = message.get("error").and_then(Value::as_u64) {
+            self.complete(id, Err(data));
+        } else if let Some(Value::String(name)) = message.remove("event")
+            && let Some(events) = &self.state().events
+        {
+            // No subscribers is not an error.
+            let _ = events.send(Event { name, data });
+        }
+    }
+
+    /// Hands a reply to its caller, unless the caller gave up on it.
+    fn complete(&self, id: u64, outcome: Result<Value, Value>) {
+        let Some(pending) = self.state().pending.remove(&id) else {
+            return;
+        };
+        let result = outcome.map_err(|data| DsliteError::Command {
+            message: data
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            command: pending.command,
+            data,
+        });
+        let _ = pending.reply.send(result);
+    }
+}
+
+async fn send(
+    mut sink: SplitSink<Socket, Message>,
+    mut requests: mpsc::UnboundedReceiver<Message>,
+) {
+    while let Some(message) = requests.recv().await {
+        let close = matches!(message, Message::Close(_));
+        if sink.send(message).await.is_err() || close {
+            return;
+        }
+    }
+    // Every handle was dropped.
+    let _ = sink.close().await;
+}
+
+async fn receive(
+    shared: Arc<Shared>,
+    mut stream: SplitStream<Socket>,
+    closed: watch::Sender<Option<Arc<str>>>,
+) {
+    let reason = loop {
+        match stream.next().await {
+            Some(Ok(Message::Text(text))) => shared.dispatch(text.as_str()),
+            Some(Ok(Message::Close(frame))) => {
+                break match frame {
+                    Some(frame) if !frame.reason.is_empty() => {
+                        format!("closed by DSLite: {}", frame.reason)
+                    }
+                    _ => "closed by DSLite".to_owned(),
+                };
+            }
+            Some(Ok(_)) => {}
+            Some(Err(tungstenite::Error::ConnectionClosed)) | None => {
+                break "connection ended".to_owned();
+            }
+            Some(Err(err)) => break err.to_string(),
+        }
+    };
+    let reason: Arc<str> = Arc::from(reason);
+    let pending = {
+        let mut state = shared.state();
+        state.closed = Some(Arc::clone(&reason));
+        // Dropping the sender ends every subscription.
+        state.events = None;
+        std::mem::take(&mut state.pending)
+    };
+    for (_, pending) in pending {
+        let _ = pending
+            .reply
+            .send(Err(DsliteError::Closed(reason.to_string())));
+    }
+    let _ = closed.send(Some(reason));
+}
+
+/// DSLite sends integers that do not fit a JSON double as `"!bi:<decimal>"`
+/// strings. Those that fit 64 bits become numbers again.
+fn revive_big_ints(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            let Some(digits) = text.strip_prefix("!bi:") else {
+                return;
+            };
+            if let Ok(number) = digits.parse::<u64>() {
+                *value = Value::from(number);
+            } else if let Ok(number) = digits.parse::<i64>() {
+                *value = Value::from(number);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(revive_big_ints),
+        Value::Object(map) => map.values_mut().for_each(revive_big_ints),
+        _ => {}
+    }
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn big_ints_revive_anywhere_in_a_reply() {
+        let mut value = json!([
+            "!bi:18446744073709551615",
+            {"low": "!bi:-9223372036854775808", "text": "!bi:not a number"},
+            "!bi:99999999999999999999",
+            "plain",
+        ]);
+        revive_big_ints(&mut value);
+        assert_eq!(
+            value,
+            json!([
+                u64::MAX,
+                {"low": i64::MIN, "text": "!bi:not a number"},
+                "!bi:99999999999999999999",
+                "plain",
+            ])
+        );
+    }
+}
