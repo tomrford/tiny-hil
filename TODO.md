@@ -10,11 +10,20 @@ Rough working list for early development.
       app.out` against `cargo run --example layout -- app.out`. Expect the
       11 runtime variables Go skipped to appear, and longer qualified names
       wherever file base names or static function names collide.
-- [ ] Extend the fixture (needs cl2000): a self-referential struct, a
-      flexible array member, same-named function statics, overlaid CLA
-      locals, a signed bitfield.
+- [ ] Rebuild the fixtures (`testdata/build.sh`, needs cl2000): `fixture.c`
+      gained a self-referential struct, a flexible array member, a signed
+      bitfield, same-named block statics, the `g_toggle` tearing probe and a
+      main loop that disables the watchdog. The `.out` files predate these.
+      Do it after the Go parity check: Go's symdump rejects the ambiguous
+      block statics. Then add Rust tests for the new shapes.
+- [ ] Not covered by the fixture: overlaid CLA locals, same-named static
+      functions in two files.
 - [x] `dslite` on `tokio`/`tokio-tungstenite`, tested against a fake server.
-- [ ] Port `symcheck` and the hardware benchmark; rerun on the F280049C.
+- [x] Port `symcheck` and the hardware benchmark (`examples/`).
+- [ ] Run them on the F280049C: `symcheck --load --write` on the fixture,
+      `symcheck` on the production image, `bench` against both (with
+      `--toggle g_toggle` on the rebuilt fixture). Update the table in
+      `docs/design.md`.
 - [ ] Delete `go/` once the above match.
 - [ ] After production parity, delete the parity tooling:
       `src/symbols/dump.rs`, `examples/layout.rs`, `testdata/fixture.layout`
@@ -34,7 +43,8 @@ Rough working list for early development.
 ## Hardware questions
 
 - [ ] Are 32-bit accesses (`bitSize` 32) atomic while running, so `float`
-      and `uint32_t` values cannot tear?
+      and `uint32_t` values cannot tear? `bench --toggle g_toggle` measures
+      it, with separate 16-bit reads as the control.
 - [ ] Can debug writes reach CLA→CPU message RAM, and CLA-owned data RAM?
 - [ ] Ordering guarantees for interleaved pipelined writes and reads.
 - [ ] XDS110 firmware: DSLite 21 asks for 3.0.0.43. What does that mean for

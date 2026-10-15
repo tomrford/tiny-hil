@@ -38,6 +38,19 @@ cargo run --example layout -- app.out > rust.layout
 diff go.layout rust.layout
 ```
 
+### Hardware
+
+`examples/` holds tools that need a probe and target:
+
+```sh
+# Symbols against DSLite's evaluator. The fixture loads into RAM, so flash
+# is left alone; --write also writes test patterns.
+cargo run --example symcheck -- --ccxml board.ccxml --program testdata/fixture-dwarf3.out --load --write
+
+# Access timings, write checks and the 32-bit tearing test.
+cargo run --release --example bench -- --ccxml board.ccxml --program testdata/fixture-dwarf3.out --load --scratch 0x9400 --toggle g_toggle
+```
+
 ### Go reference
 
 Run from `go/`:
