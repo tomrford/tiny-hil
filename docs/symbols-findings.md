@@ -1,0 +1,82 @@
+# Symbols from DWARF: findings
+
+Can a firmware's `.out` alone give an agent every variable by its C name?
+Yes, with one compiler flag. Measured October 2026 with TI C2000 code
+generation tools 22.6 LTS (EABI) and DSLite 21.0, on an F280049C LaunchPad.
+
+## Results
+
+| Image | Variables | Scalar leaves | Layout vs DSLite | Integer values vs DSLite |
+| --- | --- | --- | --- | --- |
+| `symbols/testdata/fixture-dwarf3.out`, RAM-loaded, with test patterns written | 6 | 56 | 50/50 | 28/28 |
+| Production C28x + CLA firmware (~30 k words of code) | 278 typed | 14,279 | 13,989/13,989 | 3,729/3,729 |
+
+How these were checked:
+- **Scope:** layout and values were compared against DSLite's evaluator
+  (`&(path)`, `sizeof(path)`, `path`) for globals and file statics; see
+  `cmd/symcheck`.
+- **Bitfields:** compared by value after writing patterns.
+- **Floats:** checked by inspection instead (see the DSLite limitations
+  below).
+- **Speed:** resolution needs no target or DSLite; parsing the production
+  image takes milliseconds.
+
+## Build requirements
+
+- **`--symdebug:dwarf --symdebug:dwarf_version=3`.**
+  - With DWARF 4, cl2000 moves types into `.debug_types` type units. Go's
+    `debug/dwarf` reads them internally but exposes no way to follow a
+    type-unit reference, so `symbols` skips such variables.
+  - TI's precompiled runtime library uses type units even in a DWARF 3
+    image: 11 runtime-internal variables are skipped, and lookups explain
+    why.
+- **Code generation.** At `-Ooff`, enabling DWARF changed generated code
+  by 2 words in one file; data layout was identical. Use it for a dedicated
+  build variant, not as proof that release code is unchanged.
+- **Image size.** The `.out` grows from about 260 KB to about 870 KB.
+  Debug info is not loaded to the target.
+
+## TI DWARF specifics handled by `symbols`
+
+- **Units:** sizes and offsets are in 16-bit units on C28x (`float` has
+  size 2), matching C28x addressing. `File.UnitBits` is 16 for
+  `EM_TI_C2000`.
+- **Word order:** multi-word values store the low word at the lower
+  address. Float decoding was confirmed: the other order yields denormals.
+- **Vendor tag `0x4080`:** wraps types under `volatile`, for example in
+  CLA message RAM. Go's `debug/dwarf` turns it into an opaque
+  `UnsupportedType` that loses the inner type, so `symbols` builds its own
+  type model from raw entries and treats vendor tags as transparent.
+- **Pointer size:** pointer types carry no `DW_AT_byte_size`; it is taken
+  from the ELF address size (2 units on C28x).
+- **Bitfields:** use DWARF 3 `DW_AT_bit_offset`, counted from the most
+  significant bit of the storage unit. They are converted to an LSB offset;
+  hardware writes and reads agree with DSLite.
+- **Function-scope variables:** these include true statics and the locals
+  of stackless cores (CLA). The latter have fixed addresses in an overlaid
+  scratchpad: 63 of the 91 share an address with another. They are
+  resolvable and flagged `Overlaid` when shared, but are only meaningful
+  while their function runs.
+
+## DSLite evaluator limitations
+
+These favour resolving symbols ourselves and reading memory raw:
+
+- **Floats:** `scripting.expressions.evaluate` never replies for
+  float-typed variables. After a few dozen abandoned requests, DSLite
+  exited.
+- **Static scoping:** DSLite resolves statics only in the current scope,
+  plus a scoped form for file statics, `'file.c'::name`. It has no form for
+  function statics.
+- **Types:** without DWARF it cannot evaluate struct members at all
+  ("cannot access member of rvalue").
+
+## Naming
+
+Agents use the real C names: no alias layer is needed.
+- **Globals:** `g_block.cal[2].gain`.
+- **File statics:** `file.c::name`.
+- **Function statics:** `function::name`.
+- **Unqualified names:** these prefer a global, then a unique static.
+  Ambiguous names are rejected with the qualified candidates listed.
+- **Stack locals:** these have no fixed address and are out of scope.

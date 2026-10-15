@@ -86,16 +86,20 @@ Windows. Measured with a raw websocket client, without node or TI's packages.
 
   Values must be written after the C runtime startup code, or `.cinit` and
   module init functions overwrite them.
-- **Signals:** names resolve to address and type from the ELF's DWARF, with
-  DSLite expression evaluation as a fallback. Reads and writes are by address,
-  batched. C28x memory is addressed in 16-bit words; a `float` spans two words.
+- **Signals:** names resolve to address and type from the ELF's DWARF through
+  the `symbols` package, using the real C names, with no alias or map file.
+  Reads and writes are by address, batched, and decoded locally. C28x memory
+  is addressed in 16-bit words; a `float` spans two words, low word first.
+  See [symbols-findings.md](symbols-findings.md).
 - **Communication plugins (later, optional):** CAN via
   `github.com/tomrford/gocan`, and serial. They share the daemon's clock and
   event log, so frames and memory samples correlate.
 
 ## Preparing a firmware project
 
-1. **Symbols:** build with full DWARF (`--symdebug:dwarf` for TI cl2000).
+1. **Symbols:** build with DWARF 3 (`--symdebug:dwarf
+   --symdebug:dwarf_version=3` for TI cl2000). DWARF 4 type units are not
+   supported.
 2. **Target config:** provide a `.ccxml` for the LaunchPad probe. Raising TCLK
    (e.g. 14 MHz) helps throughput.
 3. **LaunchPad build variant:**
@@ -110,16 +114,16 @@ Windows. Measured with a raw websocket client, without node or TI's packages.
      peripheral or from the debugger.
    - Place the struct in RAM that every reading core can access (e.g. the
      CLA).
-5. **Signal map:** the project lists the signals and init sequences it exposes
-   (format to be decided once the primitives exist).
+5. **Config (optional):** paths and the startup sequence (run-to symbol,
+   initial values). Signals need no map: they are the firmware's own C names.
 
 ## Roadmap
 
 1. **`dslite` Go client:** spawn and supervise, a pipelined websocket protocol,
    and typed core commands. Validate against the numbers above.
-2. **Symbols:** check that Go's `debug/dwarf` parses TI cl2000 output (16-bit
-   addressing units, TI extensions). If not, resolve once through DSLite and
-   cache.
+2. **Symbols (done):** `symbols` builds its own type model from DWARF 3 and
+   matches DSLite on a production image. See
+   [symbols-findings.md](symbols-findings.md).
 3. **Daemon and CLI:** `up`, `flash`, `reset`, `run`, `halt`, `get`, `set`,
    `snapshot`, `trace` and `down`, with a request scheduler that coalesces
    and pipelines.

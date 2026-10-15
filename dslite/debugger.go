@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
@@ -53,9 +54,14 @@ type Cores struct {
 }
 
 // Configure loads a target configuration (.ccxml) and returns its cores.
+// Relative paths are resolved here: DSLite runs in its own directory.
 func (debugger *Debugger) Configure(ctx context.Context, ccxml string) (Cores, error) {
 	var cores Cores
-	err := debugger.conn.CallInto(ctx, &cores, "scripting.configure", ccxml)
+	ccxml, err := filepath.Abs(ccxml)
+	if err != nil {
+		return cores, err
+	}
+	err = debugger.conn.CallInto(ctx, &cores, "scripting.configure", ccxml)
 	return cores, err
 }
 
@@ -152,12 +158,20 @@ func (core *Core) IsHalted(ctx context.Context) (bool, error) {
 // LoadProgram loads an executable (programming flash where needed) and its
 // symbols, leaving the program counter at its entry point.
 func (core *Core) LoadProgram(ctx context.Context, path string) error {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
 	return core.call(ctx, "memory.loadProgram", path)
 }
 
 // LoadSymbols replaces the loaded symbols with those of an executable without
 // touching target memory.
 func (core *Core) LoadSymbols(ctx context.Context, path string) error {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
 	return core.call(ctx, "symbols.load", path)
 }
 
