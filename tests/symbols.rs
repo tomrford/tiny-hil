@@ -53,6 +53,43 @@ fn layout_follows_c28x_rules() {
     }
 }
 
+/// C11 anonymous members are reached by their own names, at their offsets
+/// inside the parent.
+#[test]
+fn anonymous_members_belong_to_the_parent() {
+    let image = &fixture();
+    let anon = lookup(image, "g_anon");
+    assert_eq!(image.ty(anon.ty).size, 4);
+    for (path, offset, bits) in [
+        ("g_anon.tag", 0, None),
+        ("g_anon.raw", 2, None),
+        ("g_anon.lo", 2, Some((0, 8))),
+        ("g_anon.hi", 2, Some((8, 8))),
+        ("g_anon.next", 3, None),
+    ] {
+        let location = lookup(image, path);
+        assert_eq!(location.address - anon.address, offset, "{path}");
+        let got = location.bits.map(|bits| (bits.offset, bits.size));
+        assert_eq!(got, bits, "{path}");
+    }
+    let paths: Vec<String> = image
+        .leaves("g_anon")
+        .unwrap()
+        .into_iter()
+        .map(|leaf| leaf.path)
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "g_anon.tag",
+            "g_anon.raw",
+            "g_anon.lo",
+            "g_anon.hi",
+            "g_anon.next"
+        ]
+    );
+}
+
 #[test]
 fn recursive_and_flexible_types() {
     let image = &fixture();
@@ -131,36 +168,44 @@ fn variables_have_scopes() {
     assert_eq!(image.unit_bits, 16);
     let unsupported: Vec<_> = image.variables.iter().filter(|v| v.ty.is_err()).collect();
     assert!(unsupported.is_empty(), "{unsupported:?}");
-    for (name, scope) in [
-        ("g_block", Scope::Global),
-        ("g_shared", Scope::Global),
-        (
-            "fixture.c::s_counter",
-            Scope::File {
-                file: "fixture.c".to_owned(),
-            },
-        ),
-        (
-            "fixture_tick::s_calls",
-            Scope::Function {
-                file: "fixture.c".to_owned(),
-                function: "fixture_tick".to_owned(),
-            },
-        ),
+    // Files are joined to the directory build.sh compiled them in, so the
+    // full path depends on the build machine.
+    let in_fixture = |scope: &Scope| {
+        scope
+            .file()
+            .is_some_and(|file| file.ends_with("/testdata/fixture.c"))
+    };
+    for (name, kind) in [
+        ("g_block", "global"),
+        ("g_shared", "global"),
+        ("fixture.c::s_counter", "file"),
+        ("fixture_tick::s_calls", "function"),
     ] {
         let variable = image
             .variable(name)
             .unwrap_or_else(|err| panic!("{name}: {err}"));
-        assert_eq!(variable.scope, scope, "{name}");
+        let scope = &variable.scope;
+        match kind {
+            "global" => assert_eq!(*scope, Scope::Global, "{name}"),
+            "file" => assert!(
+                matches!(scope, Scope::File { .. }) && in_fixture(scope),
+                "{scope:?}"
+            ),
+            _ => assert!(
+                matches!(scope, Scope::Function { function, .. } if function == "fixture_tick")
+                    && in_fixture(scope),
+                "{scope:?}"
+            ),
+        }
         assert_eq!(variable.qualified_name, name);
     }
-    // Unqualified names find a unique static.
-    assert_eq!(
-        image.variable("s_counter").unwrap().scope,
-        Scope::File {
-            file: "fixture.c".to_owned()
-        }
-    );
+    // Unqualified names find a unique static, and any path suffix selects it.
+    for name in ["s_counter", "testdata/fixture.c::s_counter"] {
+        assert_eq!(
+            image.variable(name).unwrap().qualified_name,
+            "fixture.c::s_counter"
+        );
+    }
 }
 
 #[test]

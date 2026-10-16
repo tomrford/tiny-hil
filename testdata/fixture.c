@@ -1,5 +1,5 @@
 /* Test fixture: one of each C shape the symbols resolver must handle, and a
- * main loop for the hardware examples. Built for C28x by build.sh; it loads
+ * main loop for hardware checks. Built for C28x by build.sh; it loads
  * into RAM and runs without the C runtime. fixture_start.asm stands in for
  * the C startup code: it calls fixture_init, then main. */
 
@@ -71,7 +71,21 @@ typedef struct {
 } sbits_t;
 sbits_t g_sbits;
 
-/* Tearing probe for examples/bench.rs: main flips it between two values that
+/* C11 anonymous members: their fields are the parent's, g_anon.lo. */
+typedef struct {
+    u16 tag;
+    union {
+        u32 raw;
+        struct {
+            u16 lo : 8;
+            u16 hi : 8;
+            u16 next;
+        };
+    };
+} anon_t;
+anon_t g_anon;
+
+/* Tearing probe for hardware checks: main flips it between two values that
  * differ in both 16-bit words. Reading anything else is a torn access. */
 #define TOGGLE_A 0x0000FFFFUL
 #define TOGGLE_B 0x00010000UL

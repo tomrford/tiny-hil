@@ -148,10 +148,33 @@ fn fixed_address(entry: &Entry<'_>, address_size: u8) -> Option<u64> {
     )
 }
 
-/// A compilation unit path with `/` separators; TI writes backslashes on
-/// Windows.
-fn unit_path(path: &str) -> String {
-    path.replace('\\', "/")
+/// A compilation unit's source file: its name joined to the compilation
+/// directory unless already absolute, with `.` and `..` resolved and `/`
+/// separators (TI writes backslashes on Windows). The same file name
+/// compiled from two directories stays two files.
+fn unit_file(comp_dir: Option<&str>, name: &str) -> String {
+    let name = name.replace('\\', "/");
+    let absolute = name.starts_with('/') || name.as_bytes().get(1) == Some(&b':');
+    let path = match comp_dir {
+        Some(dir) if !absolute && !dir.is_empty() => format!("{}/{name}", dir.replace('\\', "/")),
+        _ => name,
+    };
+    let mut components: Vec<&str> = Vec::new();
+    for (index, component) in path.split('/').enumerate() {
+        match component {
+            // A leading empty component is the root.
+            "" if index == 0 => components.push(component),
+            "" | "." => {}
+            ".." if components
+                .last()
+                .is_some_and(|last| !matches!(*last, "" | "..")) =>
+            {
+                components.pop();
+            }
+            _ => components.push(component),
+        }
+    }
+    components.join("/")
 }
 
 /// A type in the arena while it is being built.
@@ -225,7 +248,10 @@ impl<'a, 'data> Builder<'a, 'data> {
                 continue;
             }
             let file = match &unit.name {
-                Some(name) => unit_path(&name.to_string_lossy()),
+                Some(name) => unit_file(
+                    unit.comp_dir.map(|dir| dir.to_string_lossy()).as_deref(),
+                    &name.to_string_lossy(),
+                ),
                 None => String::new(),
             };
             // Enclosing entries with children, innermost last: (depth, function name).
@@ -429,10 +455,34 @@ impl<'a, 'data> Builder<'a, 'data> {
             dw::DW_TAG_structure_type | dw::DW_TAG_union_type => {
                 let mut fields = Vec::new();
                 for child in self.children(key)? {
-                    if child.tag() == dw::DW_TAG_member
-                        && let Some(field) = self.field(unit, &child)?
-                    {
+                    if child.tag() != dw::DW_TAG_member {
+                        continue;
+                    }
+                    let Some(field) = self.field(unit, &child)? else {
+                        continue;
+                    };
+                    // C11 anonymous members: their fields are the parent's.
+                    // Nested ones were already promoted when their type was
+                    // built.
+                    let promoted = match &self.built(field.ty).kind {
+                        TypeKind::Struct(inner) | TypeKind::Union(inner)
+                            if is_anonymous(&field.name) =>
+                        {
+                            Some(inner.clone())
+                        }
+                        _ => None,
+                    };
+                    let Some(inner) = promoted else {
                         fields.push(field);
+                        continue;
+                    };
+                    for member in inner {
+                        let offset = field.offset.checked_add(member.offset).ok_or(
+                            SymbolsError::SizeOverflow {
+                                offset: self.section_offset(key),
+                            },
+                        )?;
+                        fields.push(Field { offset, ..member });
                     }
                 }
                 ty.kind = if tag == dw::DW_TAG_union_type {
@@ -592,6 +642,12 @@ impl<'a, 'data> Builder<'a, 'data> {
     }
 }
 
+/// Whether a member is an anonymous struct or union. GCC leaves it unnamed;
+/// cl2000 names it after its generated type, `$P$T0`.
+fn is_anonymous(name: &str) -> bool {
+    name.is_empty() || name.starts_with("$P$T")
+}
+
 /// Length of an array dimension: `DW_AT_count`, or `DW_AT_upper_bound` + 1
 /// (C arrays start at 0). `None` for flexible, zero-length or unknown bounds.
 fn subrange_len(entry: &Entry<'_>) -> Option<u64> {
@@ -689,6 +745,31 @@ mod tests {
         let mut unsigned = enumerators(&[0xFFFF]);
         assert!(!enum_signedness(Some(false), 16, &mut unsigned));
         assert_eq!(values(&unsigned), [0xFFFF]);
+    }
+
+    #[test]
+    fn unit_files_join_the_compilation_directory() {
+        // Compiled from inside each directory: the name alone is ambiguous.
+        assert_eq!(
+            unit_file(Some("/build/motor"), "control.c"),
+            "/build/motor/control.c"
+        );
+        assert_eq!(
+            unit_file(Some("/build/pfc"), "control.c"),
+            "/build/pfc/control.c"
+        );
+        // CCS builds from a configuration directory beside the sources.
+        assert_eq!(
+            unit_file(Some(r"C:\ws\app\Debug"), r"..\src\main.c"),
+            "C:/ws/app/src/main.c"
+        );
+        assert_eq!(unit_file(Some("/build"), "./a/../b.c"), "/build/b.c");
+        // Absolute names ignore the directory.
+        assert_eq!(unit_file(Some("/build"), "/src/a.c"), "/src/a.c");
+        assert_eq!(unit_file(Some("/build"), r"D:\src\a.c"), "D:/src/a.c");
+        // Without a directory, what the compiler recorded.
+        assert_eq!(unit_file(None, "../src/a.c"), "../src/a.c");
+        assert_eq!(unit_file(None, "a.c"), "a.c");
     }
 
     #[test]

@@ -73,6 +73,13 @@ How these were checked:
 - **Bitfield storage:** a bitfield is read and written through its own
   storage size (`DW_AT_byte_size` on the member, else its declared type),
   so a write touches only the units that hold it.
+- **Anonymous members:** cl2000 names a C11 anonymous struct or union
+  member after its generated type, `$P$T0`, where GCC leaves it unnamed.
+  `symbols` promotes its fields into the parent at their offsets, so paths
+  read as in C, `x.raw`.
+- **Source files:** cl2000 records each unit's name as given on the command
+  line plus `DW_AT_comp_dir`. Files are named by both, so `control.c`
+  compiled in two directories stays two files.
 - **CLA locals:** the CLA has no stack, so cl2000 gives its locals and
   arguments fixed addresses in a `.scratchpad` section that functions
   never live at the same time share. They appear in DWARF like statics,

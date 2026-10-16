@@ -54,8 +54,9 @@ pub struct Variable {
     pub ty: Result<TypeId, String>,
 }
 
-/// Where a variable is visible in C. Files are compile unit paths as the
-/// compiler recorded them, with `/` separators.
+/// Where a variable is visible in C. Files are compilation unit paths,
+/// joined to the compilation directory when the compiler recorded one, with
+/// `/` separators.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
     Global,
