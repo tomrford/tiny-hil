@@ -27,6 +27,8 @@ cargo clippy -- -D warnings
 cargo fmt --check
 ```
 
+CI builds and lints on Linux and Windows; tests run locally.
+
 The fixture in `testdata` is rebuilt with `build.sh`, which needs TI's
 C2000 compiler on `PATH`.
 
