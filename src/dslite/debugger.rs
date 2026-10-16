@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
-use super::{Connection, DsliteError, NO_ARGS};
+use super::{Connection, DsliteError, NO_ARGS, Reply};
 
 /// The DSLite root module: target configuration and core lookup.
 #[derive(Clone, Debug)]
@@ -170,33 +170,23 @@ impl Core {
         self.command("symbols.load", (absolute(path)?,)).await
     }
 
-    /// Reads `count` values of `bit_size` bits starting at `address`.
-    pub async fn read(
-        &self,
-        address: u64,
-        count: usize,
-        bit_size: Option<u32>,
-    ) -> Result<Vec<u64>, DsliteError> {
+    /// Reads `count` values of `bit_size` bits starting at `address`. Like
+    /// every call, the request is sent at once, so memory requests reach the
+    /// target in the order they are made.
+    pub fn read(&self, address: u64, count: usize, bit_size: Option<u32>) -> Reply<Vec<u64>> {
         self.connection
             .call("scripting.memory.read", (address, count, bit_size))
-            .await
     }
 
-    pub async fn read_one(&self, address: u64, bit_size: Option<u32>) -> Result<u64, DsliteError> {
+    pub fn read_one(&self, address: u64, bit_size: Option<u32>) -> Reply<u64> {
         self.connection
             .call("scripting.memory.readOne", (address, bit_size))
-            .await
     }
 
     /// Writes values of `bit_size` bits starting at `address`.
-    pub async fn write(
-        &self,
-        address: u64,
-        values: &[u64],
-        bit_size: Option<u32>,
-    ) -> Result<(), DsliteError> {
-        self.command("memory.write", (address, values, bit_size))
-            .await
+    pub fn write(&self, address: u64, values: &[u64], bit_size: Option<u32>) -> Reply<IgnoredAny> {
+        self.connection
+            .call("scripting.memory.write", (address, values, bit_size))
     }
 
     /// Sets a debugger setting, such as `AllowInterruptsWhenHalted`.

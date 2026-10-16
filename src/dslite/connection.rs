@@ -6,8 +6,11 @@
 //! latency but pipelined accesses complete about every millisecond.
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -114,26 +117,35 @@ impl Connection {
         })
     }
 
-    /// Sends a command and decodes its reply data. `args` must serialise to
-    /// a JSON array: a tuple such as `(address, count)`, or [`NO_ARGS`].
-    /// Use `serde::de::IgnoredAny` for replies without useful data.
+    /// Sends a command and returns its reply, to await. `args` must
+    /// serialise to a JSON array: a tuple such as `(address, count)`, or
+    /// [`NO_ARGS`]. Use `serde::de::IgnoredAny` for replies without useful
+    /// data.
     ///
-    /// Dropping the future abandons the reply, but DSLite still executes a
-    /// command that was already sent.
-    pub async fn call<T: DeserializeOwned>(
+    /// The request is queued when `call` is made, not when the reply is
+    /// first polled, so requests reach DSLite in the order of the calls.
+    pub fn call<T: DeserializeOwned>(&self, command: &str, args: impl Serialize) -> Reply<T> {
+        let state = match self.send(command, args) {
+            Ok((id, replied)) => Waiting::Sent {
+                shared: Arc::clone(&self.shared),
+                id,
+                replied,
+                _open: self.outgoing.clone(),
+            },
+            Err(err) => Waiting::Failed(Some(err)),
+        };
+        Reply {
+            command: command.to_owned(),
+            state,
+            _value: PhantomData,
+        }
+    }
+
+    fn send(
         &self,
         command: &str,
         args: impl Serialize,
-    ) -> Result<T, DsliteError> {
-        let data = self.call_value(command, args).await?;
-        T::deserialize(&data).map_err(|source| DsliteError::Decode {
-            command: command.to_owned(),
-            data: truncate(&data.to_string(), 200),
-            source,
-        })
-    }
-
-    async fn call_value(&self, command: &str, args: impl Serialize) -> Result<Value, DsliteError> {
+    ) -> Result<(u64, oneshot::Receiver<Result<Value, DsliteError>>), DsliteError> {
         #[derive(Serialize)]
         struct Request<'a, A> {
             id: u64,
@@ -163,17 +175,11 @@ impl Connection {
             }
             State::Closed { reason } => return Err(DsliteError::Closed(reason.to_string())),
         }
-        // Removes the pending entry if this future is dropped early.
-        let _forget = Forget {
-            shared: &self.shared,
-            id,
-        };
         if self.outgoing.send(Message::text(text)).is_err() {
+            self.shared.forget(id);
             return Err(self.shared.closed_error());
         }
-        replied
-            .await
-            .unwrap_or_else(|_| Err(self.shared.closed_error()))
+        Ok((id, replied))
     }
 
     /// Events received from now on. A subscriber that falls more than
@@ -205,22 +211,82 @@ impl Connection {
     }
 }
 
-struct Forget<'a> {
-    shared: &'a Shared,
-    id: u64,
+/// The reply to a [`Connection::call`], decoded as `T`. Dropping it
+/// abandons the reply, but DSLite still runs the command, which was sent
+/// when the call was made.
+#[must_use = "the command is sent either way; await the reply to see its result"]
+pub struct Reply<T> {
+    command: String,
+    state: Waiting,
+    _value: PhantomData<fn() -> T>,
 }
 
-impl Drop for Forget<'_> {
+enum Waiting {
+    /// The request never left; the error is taken when polled.
+    Failed(Option<DsliteError>),
+    Sent {
+        shared: Arc<Shared>,
+        id: u64,
+        replied: oneshot::Receiver<Result<Value, DsliteError>>,
+        /// Keeps the connection open until the reply arrives or is
+        /// abandoned: the writer closes it once every sender is gone.
+        _open: mpsc::UnboundedSender<Message>,
+    },
+}
+
+impl<T: DeserializeOwned> Future for Reply<T> {
+    type Output = Result<T, DsliteError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let result = match &mut this.state {
+            Waiting::Failed(err) => Err(err
+                .take()
+                .unwrap_or_else(|| DsliteError::Closed("reply already taken".to_owned()))),
+            Waiting::Sent {
+                shared, replied, ..
+            } => match Pin::new(replied).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(result)) => result,
+                Poll::Ready(Err(_)) => Err(shared.closed_error()),
+            },
+        };
+        Poll::Ready(result.and_then(|data| {
+            T::deserialize(&data).map_err(|source| DsliteError::Decode {
+                command: this.command.clone(),
+                data: truncate(&data.to_string(), 200),
+                source,
+            })
+        }))
+    }
+}
+
+impl<T> Drop for Reply<T> {
+    /// Removes the pending entry if the reply is abandoned.
     fn drop(&mut self) {
-        if let State::Open { pending, .. } = &mut *self.shared.state() {
-            pending.remove(&self.id);
+        if let Waiting::Sent { shared, id, .. } = &self.state {
+            shared.forget(*id);
         }
+    }
+}
+
+impl<T> std::fmt::Debug for Reply<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reply")
+            .field("command", &self.command)
+            .finish_non_exhaustive()
     }
 }
 
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn forget(&self, id: u64) {
+        if let State::Open { pending, .. } = &mut *self.state() {
+            pending.remove(&id);
+        }
     }
 
     /// Ends the connection, once: fails outstanding calls, ends

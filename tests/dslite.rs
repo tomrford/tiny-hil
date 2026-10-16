@@ -127,6 +127,19 @@ async fn serve(
         if command == "hang" {
             continue;
         }
+        if command == "slow" {
+            // Answers after a while, unless the client closes first, as a
+            // server that stops on close would.
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                _ = socket.next() => return,
+                _ = stopped.changed() => return,
+            }
+            let id = request["id"].as_u64().unwrap();
+            let reply = json!({"response": id, "data": request["data"][0]});
+            socket.send(Message::text(reply.to_string())).await.unwrap();
+            continue;
+        }
         if command == "bye" {
             socket.send(Message::Close(None)).await.unwrap();
             let answered = loop {
@@ -242,6 +255,43 @@ async fn connection_lifecycle() {
         connection.closed().await;
         let late = connection.call::<Value>("echo", (1,)).await;
         assert!(matches!(late, Err(DsliteError::Closed(_))), "{late:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn calls_are_sent_when_made() {
+    within(async {
+        // The server answers once all three have arrived, so awaiting the
+        // last first only finishes if every call was sent when it was made.
+        let fake = Fake::start(3).await;
+        let connection = Connection::connect(fake.port, None).await.unwrap();
+        let first = connection.call::<u64>("echo", (1,));
+        let second = connection.call::<u64>("echo", (2,));
+        let third = connection.call::<u64>("echo", (3,));
+        assert_eq!(third.await.unwrap(), 3);
+        assert_eq!(second.await.unwrap(), 2);
+        assert_eq!(first.await.unwrap(), 1);
+        let order: Vec<Value> = fake
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, data)| data[0].clone())
+            .collect();
+        assert_eq!(order, [json!(1), json!(2), json!(3)]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn replies_keep_the_connection_open() {
+    within(async {
+        let fake = Fake::start(1).await;
+        let connection = Connection::connect(fake.port, None).await.unwrap();
+        let reply = connection.call::<u64>("slow", (7,));
+        drop(connection);
+        assert_eq!(reply.await.unwrap(), 7);
     })
     .await;
 }
