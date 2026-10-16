@@ -14,9 +14,13 @@ use crate::symbols::SymbolsError;
 pub struct Failure {
     pub kind: Kind,
     pub message: String,
-    /// One entry per path that failed, when a batch had several.
+    /// One entry per path that failed, when a batch had several, or when
+    /// a `set` was partly written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<PathError>,
+    /// The paths a partly written `set` did write.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub written: Vec<String>,
 }
 
 /// Why one path of a batch failed.
@@ -38,6 +42,8 @@ pub enum Kind {
     NotStarted,
     /// `start` with a daemon already serving other files.
     AlreadyStarted,
+    /// The daemon is starting or exiting, and takes no commands yet.
+    Busy,
     /// A path, value or JSON document that does not fit the image.
     Request,
     /// No variable by that name.
@@ -61,7 +67,7 @@ impl Kind {
     /// be carried out.
     pub fn exit_code(self) -> i32 {
         match self {
-            Self::Target | Self::Lost | Self::Daemon => 2,
+            Self::Busy | Self::Target | Self::Lost | Self::Daemon => 2,
             _ => 1,
         }
     }
@@ -73,6 +79,7 @@ impl Failure {
             kind,
             message: message.into(),
             errors: Vec::new(),
+            written: Vec::new(),
         }
     }
 
@@ -87,6 +94,7 @@ impl Failure {
             kind: Kind::Request,
             message: format!("{} paths failed", errors.len()),
             errors,
+            written: Vec::new(),
         }
     }
 }

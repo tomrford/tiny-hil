@@ -203,6 +203,12 @@ impl Connection {
         }
     }
 
+    /// Whether the connection has ended. Set before outstanding calls are
+    /// failed, so a call that failed because of it sees it set.
+    pub fn is_closed(&self) -> bool {
+        matches!(*self.shared.state(), State::Closed { .. })
+    }
+
     /// Closes the connection for every clone and waits until it has ended.
     /// Outstanding calls fail with [`DsliteError::Closed`].
     pub async fn close(&self) {

@@ -238,6 +238,7 @@ async fn connection_lifecycle() {
 
         // Losing the server fails outstanding calls, ends subscriptions and
         // fails later calls.
+        assert!(!connection.is_closed());
         let outstanding = connection.call::<Value>("hang", NO_ARGS);
         let kill = async {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -248,6 +249,8 @@ async fn connection_lifecycle() {
             matches!(outstanding, Err(DsliteError::Closed(_))),
             "{outstanding:?}"
         );
+        // Already closed by the time a call fails because of it.
+        assert!(connection.is_closed());
         assert!(matches!(
             events.recv().await,
             Err(broadcast::error::RecvError::Closed)

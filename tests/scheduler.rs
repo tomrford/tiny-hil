@@ -14,8 +14,10 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use tiny_hil::dslite::DsliteError;
+use tiny_hil::error::Kind;
 use tiny_hil::plan::{Block, Cost, Planner, Spans};
 use tiny_hil::scheduler::{DEFAULT_LIMIT, Memory, Pending, Priority, ScheduleError, Scheduler};
+use tiny_hil::signals::{Signals, encode};
 use tiny_hil::symbols::{Image, Value};
 use tokio::time::{Instant, sleep, sleep_until};
 
@@ -124,16 +126,29 @@ impl Memory for Probe {
         let probe = self.clone();
         Box::pin(async move {
             sleep_until(start).await;
-            {
+            let result = {
                 let mut state = probe.0.lock().unwrap();
                 state.log.push(("write", address, units.len()));
-                for (address, value) in (address..).zip(units) {
-                    state.memory.insert(address, value);
+                let end = address + units.len() as u64;
+                match &state.unmapped {
+                    Some(unmapped) if address < unmapped.end && unmapped.start < end => {
+                        Err(DsliteError::Command {
+                            command: "scripting.memory.write".to_owned(),
+                            message: "Memory map prevented writing".to_owned(),
+                            data: serde_json::Value::Null,
+                        })
+                    }
+                    _ => {
+                        for (address, value) in (address..).zip(units) {
+                            state.memory.insert(address, value);
+                        }
+                        Ok(())
+                    }
                 }
-            }
+            };
             sleep_until(end + slow(RETURN)).await;
             probe.0.lock().unwrap().in_flight -= 1;
-            Ok(())
+            result
         })
     }
 }
@@ -280,6 +295,40 @@ async fn a_failed_request_fails_only_its_accesses() {
         "{bad:?}"
     );
     assert!(good.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_set_says_which_values_it_wrote() {
+    let image = Image::open("testdata/fixture.out").unwrap();
+    let count = image.resolve("g_block.count").unwrap();
+    let started = image.resolve("g_started").unwrap();
+    let toggle = image.resolve("g_toggle").unwrap();
+    let probe = Probe::default();
+    probe.0.lock().unwrap().unmapped = Some(toggle.address..toggle.address + 2);
+    let scheduler = start(&probe);
+    let signals = Signals::new(image, scheduler);
+    let values = serde_json::json!({ "g_block.count": 3, "g_toggle": 1, "g_started": 4 });
+    let writes = encode(signals.image(), values.as_object().unwrap()).unwrap();
+
+    let failure = signals.set(writes).await.unwrap_err();
+    assert_eq!(failure.kind, Kind::Target);
+    assert_eq!(failure.written, ["g_block.count", "g_started"]);
+    assert_eq!(failure.errors.len(), 1);
+    assert_eq!(failure.errors[0].path, "g_toggle");
+    assert_eq!(probe.get(count.address), 3);
+    assert_eq!(probe.get(started.address), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_values_of_a_set_share_requests() {
+    let image = Image::open("testdata/fixture.out").unwrap();
+    let first = image.resolve("g_table[0]").unwrap();
+    let probe = Probe::default();
+    let signals = Signals::new(image, start(&probe));
+    let values = serde_json::json!({ "g_table[0]": 5, "g_table[1]": 6, "g_table[2]": 7 });
+    let writes = encode(signals.image(), values.as_object().unwrap()).unwrap();
+    signals.set(writes).await.unwrap();
+    assert_eq!(probe.log(), [("write", first.address, 3)]);
 }
 
 #[tokio::test(start_paused = true)]

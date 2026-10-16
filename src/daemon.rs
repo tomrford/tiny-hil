@@ -3,9 +3,14 @@
 //!
 //! `tiny-hil start` spawns the same binary as `tiny-hil __daemon`, detached,
 //! with the resolved [`Settings`]. The daemon takes a lock in the runtime
-//! directory and brings the target up. Only then does it listen on a
-//! localhost TCP port, write the port beside the lock, and print one JSON
-//! line on stdout, its status or why it failed, which `start` waits for.
+//! directory and brings the target up, printing a JSON line on stdout for
+//! each step, which `start` passes on to its stderr. Only then does it
+//! listen on a localhost TCP port, write the port beside the lock, and
+//! print a last line, its status or why it failed, which `start` waits for.
+//! A daemon whose `start` went away keeps going.
+//!
+//! While a daemon holds the lock but is not serving, starting up or
+//! exiting, every command fails with [`Kind::Busy`].
 //!
 //! The daemon serves one connection at a time, each carrying one JSON
 //! request line and one JSON reply line, so no two commands ever overlap.
@@ -16,7 +21,7 @@
 //! way out it sets the target running if it is halted.
 
 use std::fs::File;
-use std::io::{self, BufRead as _};
+use std::io::{self, BufRead as _, Write as _};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -60,6 +65,12 @@ pub enum Request {
 enum Reply {
     Ok(Json),
     Error(Failure),
+}
+
+/// A step of bringing the target up, as the daemon tells `start`.
+#[derive(Debug, Serialize, Deserialize)]
+struct Progress {
+    progress: String,
 }
 
 /// Where the lock, the port file and the log live: a folder no other user
@@ -127,15 +138,26 @@ async fn connect(dir: &Path) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
-/// Sends one request. `Ok(None)` means no daemon is serving.
+/// Sends one request. `Ok(None)` means there is no daemon.
 pub async fn call(request: &Request) -> Result<Option<Json>, Failure> {
-    let dir = runtime_dir()?;
-    let stream = match connect(&dir).await {
+    call_in(&runtime_dir()?, request).await
+}
+
+async fn call_in(dir: &Path, request: &Request) -> Result<Option<Json>, Failure> {
+    let stream = match connect(dir).await {
         Ok(stream) => stream,
+        Err(err) if not_running(&err) && locked(dir) => return Err(busy()),
         Err(err) if not_running(&err) => return Ok(None),
         Err(err) => return Err(daemon_error("connecting to the daemon", &err)),
     };
-    exchange(stream, request, &dir).await.map(Some)
+    exchange(stream, request, dir).await.map(Some)
+}
+
+fn busy() -> Failure {
+    Failure::new(
+        Kind::Busy,
+        "tiny-hil is starting or stopping: try again shortly, or see `tiny-hil status`",
+    )
 }
 
 /// Like [`call`], for commands that need a running daemon.
@@ -148,7 +170,7 @@ pub async fn call_started(request: &Request) -> Result<Json, Failure> {
     })
 }
 
-/// Stops the daemon, if one is serving, and waits until it has exited.
+/// Stops the daemon, if there is one, and waits until it has exited.
 pub async fn stop() -> Result<Json, Failure> {
     if call(&Request::Stop).await?.is_none() {
         return Ok(json!({ "stopped": false }));
@@ -168,13 +190,13 @@ pub async fn stop() -> Result<Json, Failure> {
 }
 
 /// The daemon's part of `status`: its own status, `null` when there is no
-/// daemon, or `"busy"` for one that holds the lock but is not serving
-/// (starting up, or exiting).
+/// daemon, or `"busy"` for one that is starting up or exiting.
 pub async fn status() -> Result<Json, Failure> {
-    match call(&Request::Status).await? {
-        Some(status) => Ok(status),
-        None if locked(&runtime_dir()?) => Ok(json!({ "state": "busy" })),
-        None => Ok(Json::Null),
+    match call(&Request::Status).await {
+        Ok(Some(status)) => Ok(status),
+        Ok(None) => Ok(Json::Null),
+        Err(failure) if failure.kind == Kind::Busy => Ok(json!({ "state": "busy" })),
+        Err(failure) => Err(failure),
     }
 }
 
@@ -226,21 +248,26 @@ fn daemon_error(doing: &str, err: &io::Error) -> Failure {
 }
 
 /// Spawns a daemon for `settings` and waits until it has brought the target
-/// up. Returns the daemon's status.
+/// up, printing each step on stderr. Returns the daemon's status.
 pub fn start(settings: &Settings) -> Result<Json, Failure> {
     let dir = runtime_dir()?;
     if locked(&dir) {
         return Err(already_started());
     }
     let mut child = spawn(settings, &dir)?;
-    let stdout = child.stdout.take().expect("stdout is piped");
-    // One line once the target is up or the start failed; nothing if the
-    // daemon died.
-    let mut line = String::new();
-    io::BufReader::new(stdout)
-        .read_line(&mut line)
-        .map_err(|err| daemon_error("reading the daemon's start", &err))?;
-    parse_reply(&line, &dir)
+    let mut stdout = io::BufReader::new(child.stdout.take().expect("stdout is piped"));
+    // Steps, then one line once the target is up or the start failed;
+    // nothing if the daemon died.
+    loop {
+        let mut line = String::new();
+        stdout
+            .read_line(&mut line)
+            .map_err(|err| daemon_error("reading the daemon's start", &err))?;
+        match serde_json::from_str::<Progress>(&line) {
+            Ok(step) => eprintln!("{}", step.progress),
+            Err(_) => return parse_reply(&line, &dir),
+        }
+    }
 }
 
 fn already_started() -> Failure {
@@ -293,15 +320,11 @@ pub async fn serve(settings: Settings) -> Result<(), Failure> {
         Ok(up) => ready(&up.0).await.map(|status| (up, status)),
         Err(failure) => Err(failure),
     };
-    let reply = match &up {
-        Ok((_, status)) => Reply::Ok(status.clone()),
-        Err(failure) => Reply::Error(failure.clone()),
-    };
     // `start` waits for this line, and stdout is not used after it.
-    println!(
-        "{}",
-        serde_json::to_string(&reply).expect("replies serialise")
-    );
+    match &up {
+        Ok((_, status)) => tell(&Reply::Ok(status.clone())),
+        Err(failure) => tell(&Reply::Error(failure.clone())),
+    }
     let ((session, listener, dir, _lock), _) = up?;
     eprintln!("tiny-hil daemon {} serving", std::process::id());
 
@@ -351,7 +374,12 @@ async fn bring_up(settings: Settings) -> Result<(Session, TcpListener, PathBuf, 
     // Ours now: drop what a previous daemon left.
     let _ = File::create(log_file(&dir));
     let _ = std::fs::remove_file(port_file(&dir));
-    let session = Session::start(settings).await?;
+    let progress = |step: &str| {
+        tell(&Progress {
+            progress: step.to_owned(),
+        });
+    };
+    let session = Session::start(settings, &progress).await?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|err| daemon_error("listening", &err))?;
@@ -365,6 +393,17 @@ async fn bring_up(settings: Settings) -> Result<(Session, TcpListener, PathBuf, 
         .and_then(|()| std::fs::rename(&partial, port_file(&dir)))
         .map_err(|err| daemon_error("writing the port file", &err))?;
     Ok((session, listener, dir, lock))
+}
+
+/// Prints one line for `start`. Nothing reads it once `start` has gone,
+/// which is no reason to stop.
+fn tell(line: &impl Serialize) {
+    let mut text = serde_json::to_string(line).expect("lines serialise");
+    text.push('\n');
+    let mut stdout = io::stdout().lock();
+    let _ = stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush());
 }
 
 async fn ready(session: &Session) -> Result<Json, Failure> {
@@ -407,13 +446,14 @@ async fn answer(stream: TcpStream, session: &Session) -> Option<String> {
 /// Carries out one request. Returns its result, and why the daemon should
 /// exit after replying, if it should.
 async fn handle(request: Request, session: &Session) -> (Result<Json, Failure>, Option<String>) {
+    // Whatever failed, a failed restart leaves the target in no known state.
+    let restart = request == Request::Restart;
     let result = match request {
         Request::Stop => return (Ok(json!({ "stopped": true })), Some("stop".to_owned())),
-        Request::Restart => match session.restart().await {
-            Ok(()) => Ok(json!({ "restarted": true })),
-            // Whatever failed, the target is in no known state.
-            Err(failure) => return stopped(failure),
-        },
+        Request::Restart => session
+            .restart()
+            .await
+            .map(|()| json!({ "restarted": true })),
         Request::Status => ready(session).await,
         Request::Get { paths } => session.get(&paths).await.map(Json::Object),
         Request::Set { values } => session
@@ -422,7 +462,16 @@ async fn handle(request: Request, session: &Session) -> (Result<Json, Failure>, 
             .map(|()| json!({ "written": values.len() })),
     };
     match result {
-        Err(failure) if failure.kind == Kind::Lost => stopped(failure),
+        Err(mut failure) => {
+            // Whatever failed, if DSLite has gone, that is the failure.
+            if session.is_closed() {
+                failure.kind = Kind::Lost;
+            }
+            if restart || failure.kind == Kind::Lost {
+                return stopped(failure);
+            }
+            (Err(failure), None)
+        }
         result => (result, None),
     }
 }
@@ -448,5 +497,27 @@ mod tests {
         let reply =
             serde_json::to_string(&Reply::Error(Failure::new(Kind::NotStarted, "no"))).unwrap();
         assert_eq!(reply, r#"{"error":{"kind":"not_started","message":"no"}}"#);
+        // `start` tells steps from its last line by their shape.
+        let step = serde_json::to_string(&Progress {
+            progress: "flashing".to_owned(),
+        })
+        .unwrap();
+        assert!(serde_json::from_str::<Reply>(&step).is_err());
+        assert!(serde_json::from_str::<Progress>(&reply).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_is_not_serving_is_busy() {
+        let dir = std::env::temp_dir().join(format!("tiny-hil-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(call_in(&dir, &Request::Status).await, Ok(None));
+        // Held as a starting daemon holds it, before it writes its port.
+        let lock = File::create(lock_file(&dir)).unwrap();
+        lock.try_lock().unwrap();
+        let failure = call_in(&dir, &Request::Stop).await.unwrap_err();
+        assert_eq!(failure.kind, Kind::Busy);
+        drop(lock);
+        assert_eq!(call_in(&dir, &Request::Stop).await, Ok(None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

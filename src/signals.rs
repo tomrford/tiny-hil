@@ -6,6 +6,7 @@
 //! write accepts: numbers and booleans as such, an enum as its enumerator's
 //! name, and a float that JSON cannot hold (`NaN`, `inf`) as a string.
 
+use futures_util::future::join_all;
 use serde_json::{Map, Number, Value as Json};
 
 use crate::error::{Failure, Kind, PathError};
@@ -45,12 +46,40 @@ impl Signals {
         Ok(values)
     }
 
-    /// Writes values already checked by [`encode`], in one batch.
-    pub async fn set(&self, writes: Vec<Write>) -> Result<(), Failure> {
-        self.scheduler
-            .write(Priority::Interactive, writes)
-            .await
-            .map_err(Failure::from)
+    /// Writes values already checked by [`encode`], each as its own access.
+    /// They are submitted together, so the scheduler still plans them into
+    /// shared requests, but each value is written or fails on its own. A
+    /// failure lists the paths written and those not.
+    pub async fn set(&self, writes: Vec<(String, Write)>) -> Result<(), Failure> {
+        let count = writes.len();
+        let pending = writes.into_iter().map(|(path, write)| {
+            let done = self.scheduler.write(Priority::Interactive, vec![write]);
+            async move { (path, done.await) }
+        });
+        let mut written = Vec::new();
+        let mut errors = Vec::new();
+        for (path, result) in join_all(pending).await {
+            match result {
+                Ok(()) => written.push(path),
+                Err(err) => errors.push(PathError {
+                    path,
+                    kind: Kind::Target,
+                    message: err.to_string(),
+                }),
+            }
+        }
+        if errors.is_empty() {
+            return Ok(());
+        }
+        Err(Failure {
+            kind: Kind::Target,
+            message: format!(
+                "{} of {count} values were not written; the others were",
+                errors.len()
+            ),
+            errors,
+            written,
+        })
     }
 }
 
@@ -84,9 +113,9 @@ pub fn scalars(image: &Image, paths: &[String]) -> Result<Vec<Scalar>, Failure> 
     }
 }
 
-/// Checks and encodes every value of a `set` object. Nothing is written
-/// unless all of them fit.
-pub fn encode(image: &Image, values: &Map<String, Json>) -> Result<Vec<Write>, Failure> {
+/// Checks and encodes every value of a `set` object, with its path.
+/// Nothing is written unless all of them fit.
+pub fn encode(image: &Image, values: &Map<String, Json>) -> Result<Vec<(String, Write)>, Failure> {
     let mut writes = Vec::new();
     let mut errors = Vec::new();
     for (path, json) in values {
@@ -100,7 +129,7 @@ pub fn encode(image: &Image, values: &Map<String, Json>) -> Result<Vec<Write>, F
             scalar.encode(&value)
         });
         match write {
-            Ok(write) => writes.push(write),
+            Ok(write) => writes.push((path.clone(), write)),
             Err(err) => errors.push(PathError::new(path, &err)),
         }
     }

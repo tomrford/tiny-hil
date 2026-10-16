@@ -105,10 +105,12 @@ in [access-findings.md](access-findings.md). What shapes the design:
 ## Shape of the tool
 
 - **One Rust binary:** a CLI that also runs as the daemon. `start` spawns
-  the daemon and waits for one line on its stdout: its status once the
-  target is up, or why it failed. Only then does the daemon listen on
-  localhost TCP, one JSON request and one JSON reply per connection. Like
-  DSLite's own port, it is open to every local user.
+  the daemon, prints each step it reports on stderr (flashing progress
+  included), and waits for its last line: its status once the target is
+  up, or why it failed. Only then does the daemon listen on localhost TCP,
+  one JSON request and one JSON reply per connection. Like DSLite's own
+  port, it is open to every local user. A daemon whose `start` went away
+  keeps going, and while it starts or exits every command fails as `busy`.
 - **One request at a time:** the daemon finishes each command before it
   takes the next, so a `get` never lands in the middle of a `restart`, and a
   `stop` waits for one. Every DSLite command has a time limit.
@@ -120,7 +122,8 @@ in [access-findings.md](access-findings.md). What shapes the design:
 - **Exits:** on `stop`, after a failed `restart`, when DSLite runs past a
   time limit (it is then still busy, and runs commands in order) or goes
   away, and after 10 minutes without a request (configurable). It sets the
-  target running on the way out if it is halted.
+  target running on the way out if it is halted, as it does after a failed
+  start once the core is connected.
 - **DSLite is not bundled or redistributed.** It is found on `PATH`, then in
   the newest default CCS 20+ install. Startup checks `scripting.versionInfo`.
 - **Start sequence (`start`):**
@@ -174,7 +177,9 @@ and keeps its own queue instead of handing requests straight to DSLite.
   `set` first, then `wait` conditions, then simulation ticks, then bulk
   reads. Whenever there is room, every waiting access of the top priority
   is planned together and the request serving the oldest is sent, so
-  accesses from different clients share requests without any added wait.
+  accesses arriving together share requests without any added wait. Each
+  value of a `set` is its own access, so values share requests but succeed
+  or fail on their own.
   - Accesses are split into parts (long reads into capped pieces, writes
     into words), so one access can span several requests and one request
     can serve several accesses. A failed request fails only the accesses
@@ -216,7 +221,7 @@ tiny-hil [--config FILE] <command>
   restart                                 reset, run to main, defaults, run
   status                                  config, DSLite and daemon state
   get PATH... | get '["a", "b"]'          values by C path, in request order
-  set '{"path": value, ...}'              write values, all or none
+  set '{"path": value, ...}'              write values, checked all or none
 ```
 
 - **JSON in and out.** Every command prints one JSON document on stdout,
@@ -225,10 +230,18 @@ tiny-hil [--config FILE] <command>
   expanded into their scalar members; `set` takes the same shape. Enums read
   and write by enumerator name, floats JSON cannot hold read as `"NaN"` or
   `"inf"`, and a string can carry a number as `"0x8000"`.
+- **`set` is best effort.** Every value is checked against its path and C
+  type first, and nothing is written unless all fit. Writes cannot be
+  undone while the target runs, so once writing starts each value is
+  written on its own; a failure lists the paths it wrote in `written` and
+  the others in `errors`. A value split across two requests (only in a
+  `set` of more than 256 adjacent words) can land partly, and is reported
+  as not written.
 - **Exit codes:** 0 done, 1 a request that cannot be right (usage, config,
   unknown path, value out of range, no daemon, already started), 2 the target
-  or daemon failed. Kind `lost` means DSLite stopped answering and the daemon
-  has exited; `start` again.
+  or daemon failed. Kind `lost` means DSLite stopped answering or went away
+  and the daemon has exited; `start` again. Kind `busy` means the daemon is
+  starting or exiting; try again.
 - **Reserved:** `tiny-hil skill`, for an agent guide later.
 
 ```toml

@@ -29,6 +29,10 @@ Rough working list for early development.
 - [ ] XDS110 firmware: DSLite 21 asks for 3.0.0.43. What does that mean for
       older CCS installs on the same probe?
 - [ ] Do the macOS and Linux DSLite builds behave like Windows?
+- [ ] What do DSLite's `progress.update` events carry during a load?
+      `start` passes them on as raw JSON for now; shape its lines to them.
+- [ ] A failed load (for example a `.ccxml` for the wrong device): what
+      state is the target left in, and is setting it running right?
 
 ## Design
 
@@ -56,6 +60,10 @@ Rough working list for early development.
       gaps between registers. The current target firmware uses driverlib's
       address macros (no register variables), so this only matters for
       other users; check on an image that uses the headers.
+- [ ] Plan simulation and CLI accesses together: today only the top
+      priority is planned at once, so a `get` never shares a request with
+      waiting sim reads. Plan every waiting access, and use priority only
+      to choose the next request. Do it with simulation.
 - [ ] Scheduler on hardware: check that the 5 ms in-flight limit and the
       256-word block cap reach the throughput and latency the fake probe
       predicts (`tests/scheduler.rs`), and tune them. Writes may want more

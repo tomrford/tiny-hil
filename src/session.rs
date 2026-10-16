@@ -11,13 +11,16 @@
 //! session is no use after that: the failure is [`Kind::Lost`].
 
 use std::path::PathBuf;
+use std::pin::pin;
 use std::time::{Duration, SystemTime};
 
+use futures_util::{StreamExt, stream};
 use serde_json::{Map, Value as Json, json};
-use tokio::time::timeout;
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::time::{Instant, interval_at, timeout};
 
 use crate::config::Settings;
-use crate::dslite::{self, Core, Debugger, Process, Version};
+use crate::dslite::{self, Connection, Core, Debugger, Event, Process, Version};
 use crate::error::{Failure, Kind};
 use crate::plan::Planner;
 use crate::scheduler::{DEFAULT_LIMIT, Scheduler};
@@ -32,6 +35,8 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// Setting the target running while the daemon stops.
 const RESUME_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often `start` says it is still loading.
+const HEARTBEAT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct Session {
@@ -40,7 +45,7 @@ pub struct Session {
     version: Version,
     core: Core,
     signals: Signals,
-    defaults: Vec<Write>,
+    defaults: Vec<(String, Write)>,
     /// The program's size and modification time when it was loaded.
     stamp: Option<(u64, SystemTime)>,
     // Last, so DSLite is killed after the connections are dropped.
@@ -48,15 +53,18 @@ pub struct Session {
 }
 
 impl Session {
-    /// Brings the target up from `settings`. Everything that can be checked
-    /// without the probe is checked first.
-    pub async fn start(settings: Settings) -> Result<Self, Failure> {
+    /// Brings the target up from `settings`, telling `progress` what it is
+    /// doing. Everything that can be checked without the probe is checked
+    /// first. Once the core is connected, a failure sets the target running
+    /// if it is halted, as the daemon does on its way out.
+    pub async fn start(settings: Settings, progress: &dyn Fn(&str)) -> Result<Self, Failure> {
         settings.check_files()?;
         let image = Image::open(&settings.program)?;
         let defaults = signals::encode(&image, &settings.defaults)?;
         let dslite = find_dslite()?;
         let stamp = stamp(&settings.program);
 
+        progress(&format!("starting {}", dslite.display()));
         let process = within(COMMAND_TIMEOUT, "starting DSLite", Process::start(&dslite)).await??;
         let debugger = within(
             COMMAND_TIMEOUT,
@@ -79,6 +87,7 @@ impl Session {
                 ),
             )
         })?;
+        progress(&format!("configuring {}", settings.ccxml.display()));
         let cores = within(
             COMMAND_TIMEOUT,
             "configuring the target",
@@ -106,14 +115,8 @@ impl Session {
             debugger.open_core(&name),
         )
         .await??;
+        progress(&format!("connecting to {name}"));
         within(COMMAND_TIMEOUT, "connecting to the target", core.connect()).await??;
-        // DSLite runs to `main` after loading, as after a restart.
-        within(
-            LOAD_TIMEOUT + settings.boot_timeout,
-            "loading the program and running to main",
-            core.load_program(&settings.program),
-        )
-        .await??;
 
         let planner = Planner::for_image(&image);
         let scheduler = Scheduler::spawn(core.clone(), planner, DEFAULT_LIMIT);
@@ -127,11 +130,30 @@ impl Session {
             stamp,
             _process: process,
         };
-        if let Err(failure) = session.restart().await {
-            session.resume().await;
+        if let Err(failure) = session.boot(debugger.connection(), progress).await {
+            // After a time limit DSLite is still busy, so it could not.
+            if failure.kind != Kind::Lost {
+                session.resume().await;
+            }
             return Err(failure);
         }
         Ok(session)
+    }
+
+    /// Programs the image, then runs the restart sequence.
+    async fn boot(&self, root: &Connection, progress: &dyn Fn(&str)) -> Result<(), Failure> {
+        let program = &self.settings.program;
+        progress(&format!("flashing {}", program.display()));
+        let events = [root.subscribe(), self.core.connection().subscribe()];
+        // DSLite runs to `main` after loading, as after a restart.
+        within(
+            LOAD_TIMEOUT + self.settings.boot_timeout,
+            "loading the program and running to main",
+            reporting(self.core.load_program(program), events, progress),
+        )
+        .await??;
+        progress("resetting, running to main and writing the defaults");
+        self.restart().await
     }
 
     /// Resets the target, runs it to `main`, writes the defaults and lets it
@@ -168,6 +190,11 @@ impl Session {
         matches!(timeout(RESUME_TIMEOUT, resume).await, Ok(Ok(())))
     }
 
+    /// Whether the connection to DSLite has ended.
+    pub fn is_closed(&self) -> bool {
+        self.core.connection().is_closed()
+    }
+
     /// Resolves when the connection to DSLite has ended, with the reason.
     pub async fn closed(&self) -> String {
         self.core.connection().closed().await.to_string()
@@ -178,7 +205,8 @@ impl Session {
         within(COMMAND_TIMEOUT, "reading", self.signals.get(paths)).await?
     }
 
-    /// Writes a `set` object, all or nothing.
+    /// Writes a `set` object: nothing unless every value fits, then each
+    /// value on its own.
     pub async fn set(&self, values: &Map<String, Json>) -> Result<(), Failure> {
         let writes = signals::encode(self.signals.image(), values)?;
         within(COMMAND_TIMEOUT, "writing", self.signals.set(writes)).await?
@@ -227,6 +255,42 @@ pub fn find_dslite() -> Result<PathBuf, Failure> {
 fn stamp(path: &std::path::Path) -> Option<(u64, SystemTime)> {
     let metadata = std::fs::metadata(path).ok()?;
     Some((metadata.len(), metadata.modified().ok()?))
+}
+
+/// Runs `work`, passing DSLite's `progress.update` events to `progress`
+/// and saying every few seconds how long it has taken.
+async fn reporting<T>(
+    work: impl Future<Output = T>,
+    events: impl IntoIterator<Item = broadcast::Receiver<Event>>,
+    progress: &dyn Fn(&str),
+) -> T {
+    let mut events = stream::select_all(events.into_iter().map(|events| {
+        Box::pin(stream::unfold(events, |mut events| async move {
+            loop {
+                match events.recv().await {
+                    Ok(event) => return Some((event, events)),
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return None,
+                }
+            }
+        }))
+    }));
+    let start = Instant::now();
+    let mut ticks = interval_at(start + HEARTBEAT, HEARTBEAT);
+    let mut work = pin!(work);
+    loop {
+        tokio::select! {
+            output = &mut work => return output,
+            Some(event) = events.next() => {
+                if event.name == "progress.update" {
+                    progress(&format!("DSLite: {}", event.data));
+                }
+            }
+            _ = ticks.tick() => {
+                progress(&format!("still loading after {} s", start.elapsed().as_secs()));
+            }
+        }
+    }
 }
 
 async fn within<T>(
