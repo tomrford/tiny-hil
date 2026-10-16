@@ -18,11 +18,13 @@ const CPU1: &str = "Texas Instruments XDS110 USB Debug Probe_0/C28xx_CPU1";
 
 /// A fake DSLite. It answers requests in batches, in reverse order, to prove
 /// replies are matched by id rather than arrival order, and records every
-/// request and handshake subprotocol it sees.
+/// request and handshake subprotocol it sees. `bye` makes it close the
+/// connection; `closes` records whether each close was answered.
 struct Fake {
     port: u16,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
     subprotocols: Arc<Mutex<Vec<Option<String>>>>,
+    closes: Arc<Mutex<Vec<bool>>>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -34,11 +36,13 @@ impl Fake {
             port,
             requests: Arc::default(),
             subprotocols: Arc::default(),
+            closes: Arc::default(),
             shutdown: watch::channel(false).0,
         };
-        let (requests, subprotocols, shutdown) = (
+        let (requests, subprotocols, closes, shutdown) = (
             Arc::clone(&fake.requests),
             Arc::clone(&fake.subprotocols),
+            Arc::clone(&fake.closes),
             fake.shutdown.clone(),
         );
         tokio::spawn(async move {
@@ -54,6 +58,7 @@ impl Fake {
                     batch,
                     Arc::clone(&requests),
                     Arc::clone(&subprotocols),
+                    Arc::clone(&closes),
                     shutdown.subscribe(),
                 ));
             }
@@ -82,6 +87,7 @@ async fn serve(
     batch: usize,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
     subprotocols: Arc<Mutex<Vec<Option<String>>>>,
+    closes: Arc<Mutex<Vec<bool>>>,
     mut stopped: watch::Receiver<bool>,
 ) {
     // The error type is tungstenite's, fixed by its callback API.
@@ -120,6 +126,22 @@ async fn serve(
             .push((command.clone(), request["data"].clone()));
         if command == "hang" {
             continue;
+        }
+        if command == "bye" {
+            socket.send(Message::Close(None)).await.unwrap();
+            let answered = loop {
+                let message = tokio::select! {
+                    message = socket.next() => message,
+                    _ = stopped.changed() => break false,
+                };
+                match message {
+                    Some(Ok(Message::Close(_))) => break true,
+                    Some(Ok(_)) => {}
+                    _ => break false,
+                }
+            };
+            closes.lock().unwrap().push(answered);
+            return;
         }
         queued.push((
             request["id"].as_u64().unwrap(),
@@ -225,6 +247,24 @@ async fn connection_lifecycle() {
 }
 
 #[tokio::test]
+async fn server_close_is_answered() {
+    within(async {
+        let fake = Fake::start(1).await;
+        let connection = Connection::connect(fake.port, None).await.unwrap();
+        let bye = connection.call::<Value>("bye", NO_ARGS).await;
+        assert!(matches!(bye, Err(DsliteError::Closed(_))), "{bye:?}");
+        assert_eq!(&*connection.closed().await, "closed by DSLite");
+        // The handle is still alive, so only the writer can answer.
+        while fake.closes.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*fake.closes.lock().unwrap(), [true]);
+        drop(connection);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn typed_commands_use_the_wire_format() {
     within(async {
         let fake = Fake::start(1).await;
@@ -303,6 +343,26 @@ mod process {
             while !marker.exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
+            process.kill().await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn start_accepts_a_relative_path() {
+        within(async {
+            // DSLite runs in its own directory, which must not change what a
+            // relative path names.
+            let path = script(
+                "fake-dslite-relative",
+                "echo '{\"port\":4322}'\nexec sleep 30",
+            );
+            let cwd = std::env::current_dir().unwrap();
+            let relative = path
+                .strip_prefix(&cwd)
+                .expect("target dir inside the package");
+            let process = Process::start(relative).await.unwrap();
+            assert_eq!(process.port(), 4322);
             process.kill().await.unwrap();
         })
         .await;

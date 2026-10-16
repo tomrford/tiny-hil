@@ -67,7 +67,12 @@ impl Process {
     /// Launches DSLite and waits until it reports its websocket port. Wrap in
     /// a timeout to bound startup: dropping the future kills the process.
     pub async fn start(path: impl AsRef<Path>) -> Result<Self, DsliteError> {
-        let path = path.as_ref();
+        // Absolute, as Unix resolves a relative program path after changing
+        // to the child's directory.
+        let path = &std::path::absolute(path.as_ref()).map_err(|source| DsliteError::Io {
+            context: format!("resolving {}", path.as_ref().display()),
+            source,
+        })?;
         let mut child = Command::new(path)
             // DSLite resolves drivers and target files relative to itself.
             .current_dir(path.parent().unwrap_or(Path::new(".")))

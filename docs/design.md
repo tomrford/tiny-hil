@@ -94,8 +94,9 @@ measurements (the 64 against 41 ms came from the target's SYSCLK).
 - **Bottleneck:** the probe, a full-speed USB device behind 2-pin cJTAG. The
   host language does not matter.
 - **Pipelining:** running-target accesses have ~8 ms latency but ~1.3 ms
-  throughput. The client pipelines concurrent requests and coalesces nearby
-  reads into blocks.
+  throughput. The client pipelines concurrent requests. Coalescing nearby
+  reads into blocks is the query planner's job, not yet built; see
+  [access-findings.md](access-findings.md).
 - **Running access** does not halt the CPU (`UseLegacyStopMode=0`).
 - **Tearing:** 32-bit values tear while the firmware updates them, even when
   read with `bitSize` 32. With the fixture flipping a `uint32_t` between

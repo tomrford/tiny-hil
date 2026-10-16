@@ -133,7 +133,9 @@ impl Core {
         self.command("target.reset", NO_ARGS).await
     }
 
-    /// Sets the program counter to the loaded program's entry point.
+    /// Restarts the loaded program. With DSLite's default
+    /// `AutoRunToLabelOnRestart`, it runs through C startup and returns once
+    /// the core halts at `main`.
     pub async fn restart(&self) -> Result<(), DsliteError> {
         self.command("target.restart", NO_ARGS).await
     }
@@ -154,8 +156,10 @@ impl Core {
             .await
     }
 
-    /// Loads an executable (programming flash where needed) and its symbols,
-    /// leaving the core halted at the entry point.
+    /// Loads an executable (programming flash where needed) and its symbols.
+    /// With DSLite's default `AutoRunToLabelOnRestart`, it then runs through
+    /// C startup and returns once the core halts at `main`; wrap in a
+    /// timeout, as an image that never reaches `main` never returns.
     pub async fn load_program(&self, path: &Path) -> Result<(), DsliteError> {
         self.command("memory.loadProgram", (absolute(path)?,)).await
     }

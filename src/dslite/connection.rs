@@ -303,7 +303,16 @@ async fn send(
     mut sink: SplitSink<Socket, Message>,
     mut requests: mpsc::UnboundedReceiver<Message>,
 ) {
-    while let Some(message) = requests.recv().await {
+    let mut closed = shared.closed.subscribe();
+    loop {
+        let message = tokio::select! {
+            message = requests.recv() => message,
+            // The reader saw the connection end, e.g. DSLite closed it.
+            _ = closed.wait_for(Option::is_some) => None,
+        };
+        let Some(message) = message else {
+            break;
+        };
         let close = matches!(message, Message::Close(_));
         if let Err(err) = sink.send(message).await {
             return shared.shutdown(format!("sending to DSLite: {err}"));
@@ -313,7 +322,8 @@ async fn send(
             return;
         }
     }
-    // Every handle was dropped.
+    // Every handle was dropped, or the connection ended: this sends or
+    // answers the close and lets go of the socket.
     let _ = sink.close().await;
 }
 
