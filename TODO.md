@@ -44,8 +44,12 @@ Rough working list for early development.
       the image.
 - [ ] Lockfile location on each OS.
 - [ ] `wait` semantics: condition syntax, poll rate, timeout output.
+      Rhai is the shortlisted expression language
+      ([docs/simulation-options.md](docs/simulation-options.md)).
 - [ ] Simulation model in `tiny-hil.toml`: blocks vs expressions, tick
-      rate, which signals it owns.
+      rate, which signals it owns. Shortlist: Rhai models and Simulink
+      FMUs; check a real FMU first
+      ([docs/simulation-options.md](docs/simulation-options.md)).
 - [ ] Planner, low priority: firmware using TI's bitfield headers places
       peripheral register structures in sections with `#pragma
       DATA_SECTION`. If those come out allocated, the planner reads through
