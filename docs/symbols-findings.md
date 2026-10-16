@@ -99,12 +99,13 @@ Agents use the real C names: no alias layer is needed.
 - **Function statics:** `function::name`. If static functions in different
   files share a name, prefixed with the file: `control.c::init::calls`.
   In C, (file, function, name) is unique, short of two same-named statics
-  in different blocks of one function. Those are currently rejected as
-  ambiguous. cl2000 records a unique symbol for each
-  (`DW_AT_TI_symbol_name`, e.g. `s_hits$2`), which the map file also
-  shows. The production image has three such pairs, all CLA locals
-  declared in different blocks of one function.
-- **Lookups** accept any form that matches exactly one variable.
+  in different blocks of one function. For those, cl2000 records a unique
+  linkage name (`DW_AT_linkage_name`, `s_hits$2`), which the map file also
+  shows, and the qualified name uses it: `fixture_blocks::s_hits$2`.
+  CLA locals have no linkage name, so same-named ones stay ambiguous. The
+  production image has three such pairs.
+- **Lookups** accept any form that matches exactly one variable, by name
+  or by linkage name.
   Unqualified names prefer a global, then a unique static. Ambiguous names
   are rejected with the qualified candidates listed.
 - **Stack locals:** these have no fixed address and are out of scope.

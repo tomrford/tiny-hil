@@ -93,10 +93,10 @@ fn signed_bitfields_and_wide_values() {
     );
 }
 
-/// Statics of one name in two blocks of one function are both listed, but
-/// cannot be told apart by name yet (see TODO.md).
+/// Statics of one name in two blocks of one function are told apart by
+/// cl2000's linkage names, which the map file also shows.
 #[test]
-fn block_statics_are_ambiguous() {
+fn block_statics_use_linkage_names() {
     let image = &fixture();
     let hits: Vec<_> = image
         .variables
@@ -105,9 +105,23 @@ fn block_statics_are_ambiguous() {
         .collect();
     assert_eq!(hits.len(), 2);
     assert_ne!(hits[0].address, hits[1].address);
+    for (variable, linkage) in hits.iter().zip(["s_hits$2", "s_hits$3"]) {
+        let name = format!("fixture_blocks::{linkage}");
+        assert_eq!(variable.qualified_name, name);
+        assert_eq!(lookup(image, &name).address, variable.address);
+        assert_eq!(lookup(image, linkage).address, variable.address);
+    }
+    // Unique names keep their short form.
+    assert_eq!(
+        image
+            .variable("fixture_tick::s_calls")
+            .unwrap()
+            .qualified_name,
+        "fixture_tick::s_calls"
+    );
     for name in ["s_hits", "fixture_blocks::s_hits"] {
         let err = image.lookup(name).expect_err(name).to_string();
-        assert!(err.contains("ambiguous"), "{name}: {err}");
+        assert!(err.contains("fixture_blocks::s_hits$2"), "{name}: {err}");
     }
 }
 

@@ -9,9 +9,12 @@
 //! - a file is named by the shortest path suffix that no other source file
 //!   shares, `control.c` or `motor/control.c`;
 //! - a function static is prefixed with its file when another file has a
-//!   function of the same name with statics, `motor/control.c::init::calls`.
+//!   function of the same name with statics, `motor/control.c::init::calls`;
+//! - statics of one name in different blocks of one function take the
+//!   compiler's linkage name, `tick::calls$2`, if it tells them apart.
 //!
-//! Lookups accept any form that matches exactly one variable.
+//! Lookups accept any form that matches exactly one variable, with either
+//! the name or the linkage name.
 
 use std::collections::{HashMap, HashSet};
 
@@ -31,22 +34,46 @@ pub(super) fn qualify(variables: &mut [Variable]) {
                 functions.entry(function).or_default().insert(file);
             }
         }
-        variables
+        let qualify = |variable: &Variable, name: &str| match &variable.scope {
+            Scope::Global => name.to_owned(),
+            Scope::File { file } => format!("{}::{name}", labels[file.as_str()]),
+            Scope::Function { file, function } if functions[function.as_str()].len() > 1 => {
+                format!("{}::{function}::{name}", labels[file.as_str()])
+            }
+            Scope::Function { function, .. } => format!("{function}::{name}"),
+        };
+        let mut names: Vec<String> = variables
             .iter()
-            .map(|variable| {
-                let name = &variable.name;
-                match &variable.scope {
-                    Scope::Global => name.clone(),
-                    Scope::File { file } => format!("{}::{name}", labels[file.as_str()]),
-                    Scope::Function { file, function }
-                        if functions[function.as_str()].len() > 1 =>
-                    {
-                        format!("{}::{function}::{name}", labels[file.as_str()])
-                    }
-                    Scope::Function { function, .. } => format!("{function}::{name}"),
-                }
+            .map(|variable| qualify(variable, &variable.name))
+            .collect();
+        let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (index, name) in names.iter().enumerate() {
+            groups.entry(name).or_default().push(index);
+        }
+        let renames: Vec<(usize, String)> = groups
+            .into_values()
+            .filter(|group| group.len() > 1)
+            .filter_map(|group| {
+                let linkage: Option<Vec<&str>> = group
+                    .iter()
+                    .map(|&index| variables[index].linkage_name.as_deref())
+                    .collect();
+                let linkage = linkage?;
+                let distinct: HashSet<&str> = linkage.iter().copied().collect();
+                (distinct.len() == group.len()).then(|| {
+                    group
+                        .iter()
+                        .zip(linkage)
+                        .map(|(&index, name)| (index, qualify(&variables[index], name)))
+                        .collect::<Vec<_>>()
+                })
             })
-            .collect()
+            .flatten()
+            .collect();
+        for (index, name) in renames {
+            names[index] = name;
+        }
+        names
     };
     for (variable, name) in variables.iter_mut().zip(names) {
         variable.qualified_name = name;
@@ -107,6 +134,7 @@ mod tests {
     fn variable(name: &str, scope: Scope) -> Variable {
         Variable {
             name: name.to_owned(),
+            linkage_name: None,
             qualified_name: String::new(),
             scope,
             address: 0,
@@ -154,6 +182,38 @@ mod tests {
                 "tick::calls",
                 "motor/control.c::init::calls",
                 "pfc/control.c::init::calls",
+            ]
+        );
+    }
+
+    #[test]
+    fn block_statics_take_their_linkage_names() {
+        let linked = |name: &str, linkage: &str| Variable {
+            linkage_name: Some(linkage.to_owned()),
+            ..variable(name, function("a.c", "tick"))
+        };
+        let mut variables = vec![
+            linked("calls", "calls$1"),
+            linked("hits", "hits$2"),
+            linked("hits", "hits$3"),
+            // Locals of a stackless core have no linkage name: they stay
+            // ambiguous.
+            variable("v", function("a.c", "pwm")),
+            variable("v", function("a.c", "pwm")),
+        ];
+        qualify(&mut variables);
+        let names: Vec<&str> = variables
+            .iter()
+            .map(|v| v.qualified_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "tick::calls",
+                "tick::hits$2",
+                "tick::hits$3",
+                "pwm::v",
+                "pwm::v"
             ]
         );
     }

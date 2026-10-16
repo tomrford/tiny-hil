@@ -38,8 +38,13 @@ pub struct Image {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Variable {
     pub name: String,
+    /// The compiler's own symbol, when it differs from `name`: cl2000
+    /// numbers function statics, `s_hits$2`. It tells apart statics of one
+    /// name in different blocks of a function.
+    pub linkage_name: Option<String>,
     /// The shortest unique name in the image: `name`, `file.c::name`,
-    /// `function::name` or `dir/file.c::function::name`. See `names.rs`.
+    /// `function::name` or `dir/file.c::function::name`, with the linkage
+    /// name in place of `name` where only it is unique. See `names.rs`.
     pub qualified_name: String,
     pub scope: Scope,
     pub address: u64,
@@ -115,7 +120,10 @@ impl Image {
         let matches: Vec<&Variable> = self
             .variables
             .iter()
-            .filter(|variable| variable.name == root.name)
+            .filter(|variable| {
+                variable.name == root.name
+                    || variable.linkage_name.as_deref() == Some(root.name.as_str())
+            })
             .filter(|variable| names::owners_match(&variable.scope, &root.owners))
             .collect();
         if root.owners.is_empty()
@@ -270,6 +278,7 @@ mod tests {
     fn variable(name: &str, scope: Scope, ty: Result<TypeId, String>) -> Variable {
         Variable {
             name: name.to_owned(),
+            linkage_name: None,
             qualified_name: String::new(),
             scope,
             address: 0x100,

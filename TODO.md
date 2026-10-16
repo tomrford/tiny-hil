@@ -4,11 +4,10 @@ Rough working list for early development.
 
 ## Symbols
 
-- [ ] Same-named statics in different blocks of one function are rejected
-      as ambiguous. Qualify them with TI's symbol name instead
-      (`fixture_blocks::s_hits$2`, from `DW_AT_TI_symbol_name`, attribute
-      0x2001), which is also what the map file shows. Check that CLA
-      locals carry it too: the production image has three such pairs.
+- [ ] Same-named CLA locals in one function have no linkage name and
+      stay ambiguous, with identical candidates in the error (three pairs
+      in the production image). Name them by address, by block, or leave
+      them out? Overlaid locals are of little use while running anyway.
 - [ ] Not covered by the fixture: overlaid CLA locals (63 in the
       production image, layout matched the Go prototype) and same-named
       static functions in two files (not yet seen in a real image).

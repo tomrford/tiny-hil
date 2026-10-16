@@ -85,11 +85,15 @@ pub(super) fn parse(data: &[u8]) -> Result<Image, SymbolsError> {
         let Some(name) = builder.name(candidate.unit, &entry)? else {
             continue;
         };
+        let linkage_name = builder
+            .string(candidate.unit, &entry, dw::DW_AT_linkage_name)?
+            .filter(|linkage| *linkage != name);
         let Some(address) = fixed_address(&entry, unit.header.address_size()) else {
             continue;
         };
         variables.push(Variable {
             name,
+            linkage_name,
             qualified_name: String::new(),
             scope: candidate.scope,
             address,
@@ -273,7 +277,16 @@ impl<'a, 'data> Builder<'a, 'data> {
     }
 
     fn name(&self, unit: usize, entry: &Entry<'data>) -> Result<Option<String>, SymbolsError> {
-        let Some(value) = entry.attr_value(dw::DW_AT_name) else {
+        self.string(unit, entry, dw::DW_AT_name)
+    }
+
+    fn string(
+        &self,
+        unit: usize,
+        entry: &Entry<'data>,
+        attr: gimli::DwAt,
+    ) -> Result<Option<String>, SymbolsError> {
+        let Some(value) = entry.attr_value(attr) else {
             return Ok(None);
         };
         let name = self.dwarf.attr_string(&self.units[unit], value)?;
