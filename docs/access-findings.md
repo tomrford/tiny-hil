@@ -20,8 +20,9 @@ Measurements only: nothing here proposes a design.
     every new value of its input word on the probe's backchannel UART.
     Unless stated, results come from this image at 100 MHz.
   - **fixture:** `testdata/fixture.out`, loaded into RAM.
-  - **production-sized image:** not measured; see
-    [Open unknowns](#open-unknowns).
+  - **production:** a production-sized application already in flash,
+    with symbols from a DWARF 4 build of it; see
+    [section 8](#8-production-sized-image).
 - **Client:** a timestamping websocket client written for the
   measurements (same protocol as `src/dslite`), plus the library
   `Connection` for comparison. Latency is from queuing a request to
@@ -550,12 +551,137 @@ concurrent per-variable reads.
 2. **XDS110 firmware:** the probe still runs 3.0.0.28 (DSLite 21 asks for
    3.0.0.43). It was not updated.
 
+## 8. Production-sized image
+
+Sections 1–6 used two small RAM images. This repeats the cost, depth,
+busy and workload measurements on a production application running from
+flash, to see whether real firmware changes any of them.
+
+### Setup
+
+- **Firmware:** a production application already in flash (about 40 K
+  words of code and constants from 0x8E000, part of it copied to RAM at
+  start-up), using the CLA. Nothing was programmed: symbols were loaded
+  with `symbols.load` only.
+- **Symbols:** 206 RAM variables with 7952 distinct scalar addresses
+  (DWARF 4). One trace buffer accounts for 5000 of them, because the tool
+  takes at most 5000 leaves per variable, so random sets are weighted
+  towards it.
+- **Image against flash:** they differ. `scripting.memory.verifyProgram`
+  failed at once with "a data verification error occurred", even with
+  `VerifyIgnoreWritableData` set and every RAM address in
+  `VerifyIgnoreRanges`. It returned in under 0.1 s, so it never read the
+  target. A word-by-word comparison of every loadable segment against
+  flash found 20709 of 40293 words different. Most differ by a small
+  constant (often 2) and the version block matches, which fits a
+  neighbouring build. Symbol addresses may therefore be a few words off
+  from the real variables. That changes which values are read, not what
+  a read costs.
+- **Start-up:** flash holds no bootloader (0x80000–0x8DFFF is erased),
+  so a reset does not start the application. Every run reset the
+  target, loaded the symbols, set the PC to the image's entry point with
+  `target.restart` and ran it. The firmware then did its own start-up:
+  its RAM copies of the CLA tables appeared, the stack and LS RAM
+  changed from one second to the next, and it never halted by itself.
+- **SYSCLK: 100 MHz.** The PLL registers give XTAL × 10 / 2, assuming
+  the LaunchPad's 20 MHz crystal. CPU timer 2 runs at SYSCLK / 10000:
+  reads 200 ms apart give 99.2–99.9 MHz, within the host timing error.
+  Timers 0 and 1 run with a 16-bit period that wraps every 0.66 ms, too
+  fast to sample through the probe.
+- **Measurements:** running only, TCLK 14 MHz, the same tool and options
+  as sections 1–6. Reads covered the firmware's RAM. Writes went only to
+  unused GS RAM (0x12000), never to the firmware's variables.
+
+### Results
+
+**Cost** (sequential, linear fit over 256–4096 words; research image in
+brackets):
+
+| Request | Fixed | Per word |
+| --- | ---: | ---: |
+| `read`, `bitSize` 16 | 5.0 ms (5.3) | 31.6 µs (31.4) |
+| `read`, `bitSize` 32 and null | 5.2 ms (5.1, 5.5) | 31.6–31.8 µs (31.3–31.5) |
+| low-level `memory.read` "16" | 5.1 ms (5.5) | 32.4 µs (32.2) |
+| `write`, `bitSize` 16 and 32 | 5.4–5.5 ms (5.7–6.0) | 58.6 µs (58.3–58.5) |
+
+Sequential one-word reads, `readOne` and writes took 4.6–4.9 ms; 1024
+words 37.4 ms to read and 65.8 ms to write; 4096 words 134 and 245 ms.
+p95 below 128 words was 1.5–4× the median, as before.
+
+**Pipelined** (8 in flight, ms per request):
+
+| Words | read | read, research | write | write, research |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1.18 | 1.10 | 1.47 | 1.51 (8 in flight) |
+| 16 | 1.72 | 1.69 | 2.49 | 2.22 |
+| 64 | 3.43 | 3.3 | 5.72 | 5.4 |
+| 256 | 9.86 | 9.9 | 18.5 | 17.5 |
+| 1024 | 35.6 | 35.5 | 64.9 | 64.1 |
+| 4096 | 135.7 | 135.0 | 248.7 | 248.2 |
+
+**Depth:** as before, one-word reads and `readOne` level off at 4 in
+flight (1.10 ms per request; 4.8 ms at 1, 2.9 ms at 2). One-word writes
+improve up to 128 in flight (4.2, 1.52, 1.21 and 1.13 ms at 1, 8, 32 and
+128). 16-, 64-, 256- and 1024-word reads level off at 4 in flight at
+1.70, 3.3, 10.0 and 35.5 ms. Latency above that is queueing (134 ms at
+128 in flight). There were no errors and no reply out of order in
+about 263 000 requests.
+
+**Sequential latency:** back-to-back one-word `readOne` 7.66 ms (p05
+7.28, p95 8.24); with a 7 ms gap 6.3 ms. Both match section 1.6.
+
+**Busy-style battery** (the battery of 4.4 against the running
+application, at four addresses: LS RAM with active variables at 0x8100
+and 0xA000, an idle trace buffer at 0xC000, unused GS RAM at 0x12000):
+
+| Address | 1 word | pipelined | 1024 words |
+| --- | ---: | ---: | ---: |
+| 0x8100, 0xA000, 0xC000, 0x12000 | 5.5–6.6 ms | 1.10–1.19 ms | 41.2–42.1 ms |
+| research image, idle (4.4) | 5.1–7.1 ms | 1.07–1.13 ms | 40.9–43.1 ms |
+
+**Workloads** (real RAM scalars of the image, the same sets and
+strategies as section 6, n = 10, end-to-end ms):
+
+| Set | sequential | concurrent | blocks 0 | blocks 16 | blocks 64 | blocks 256 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 random | 7.7 | 7.7 | 7.9 | 7.7 | 7.8 | 7.8 |
+| 10 random | 78.1 | 17.9 | 16.8 | 17.0 | 21.0 | 17.1 |
+| 50 random | 406 | 55.3 | 53.5 | 52.0 | 52.5 | 128 |
+| 200 random | 983 | 224 | 216 | 181 | 214 | 380 |
+| 8 in 4 clusters | 36.8 | 11.8 | 8.0 | 8.0 | 7.9 | 7.7 |
+| 48 in 4 clusters | 236 | 54.6 | 11.6 | 11.3 | 10.4 | 10.6 |
+| 200 in 4 clusters | 961 | 213 | 26.7 | 20.6 | 20.7 | 23.6 |
+| largest struct, 563 scalars in 794 words | 2788 | 623 | 33.5 | 33.3 | 32.4 | 32.2 |
+
+- **Clusters:** consecutive real variables sit next to each other in
+  memory, so gap-0 blocks already merge each cluster: 48 scalars in 4
+  clusters become 4 requests and 200 become 10. Blocks are then 4.7–10×
+  faster than concurrent reads. With the synthetic pool of section 6
+  they gained 10–20 %.
+- **Random sets:** as before. Blocks of gap 16 gain up to 19 % (200
+  random: 155 requests instead of 200); gap 256 is 2.3× slower for 50 and
+  1.7× slower for 200.
+- **Struct:** one block is 19× faster than concurrent per-scalar reads
+  (5–14× in section 6).
+- **Poll loop** (20 random scalars, 10 s): sequential 92.4 ms (10.4 Hz);
+  concurrent 24.5 ms (38.4 Hz, p95 37.5 ms); blocks of gap 16 24.6 ms;
+  gap 256 30.9 ms; two polls in flight 20.8 ms (45.5 Hz, p95 28.1 ms).
+- **Simulation tick** (read 10 scalars, write 10 scratch words):
+  sequential 88.7 ms (10.8 Hz); reads concurrent then writes concurrent
+  27.5 ms; all 20 concurrent 23.8 ms (39.7 Hz, p95 34.1 ms); next tick's
+  reads queued with this tick's writes 23.9 ms.
+
+### What changed
+
+Per-request and per-word costs, depth, ordering, sequential latency and
+the absence of any load effect are the same as on the RAM images,
+within the spread (at the same 100 MHz SYSCLK and 14 MHz TCLK). The
+difference is the layout of real variables: dense enough that sets
+drawn from neighbouring variables collapse into a few blocks, which
+synthetic scattered variables did not show.
+
 ## Open unknowns
 
-- **Production-sized image:** not measured. The image could not be
-  confirmed to match the firmware in flash (`verifyProgram` failed, most
-  likely because the RAM loads had overwritten its RAM sections), and
-  further runs with it are waiting for the user's go-ahead.
 - Probe unplugged mid-queue.
 - 4-pin JTAG (board wired for 2-pin), Linux, macOS, newer probe firmware.
 - Read side effects of peripherals other than SCI.
