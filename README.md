@@ -33,8 +33,7 @@ C2000 compiler on `PATH`.
 ### Hardware
 
 Access cost, concurrency and consistency on hardware are measured in
-[docs/access-findings.md](docs/access-findings.md), against the brief in
-[docs/access-research.md](docs/access-research.md). Hardware checks are
+[docs/access-findings.md](docs/access-findings.md). Hardware checks are
 written for a question, run, and deleted; only their results stay, in
 `docs/`.
 

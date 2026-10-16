@@ -1,7 +1,13 @@
 # Findings: debug-probe access
 
-Answers to [access-research.md](access-research.md), measured on hardware.
-Measurements only: nothing here proposes a design.
+What debug-probe access through DSLite costs, and how it behaves while the
+target runs, measured on hardware before anything that plans or schedules
+accesses was designed. Sections follow the questions that were asked:
+cost of one request (1), concurrency (2), other DSLite commands (3),
+memory regions (4), consistency and timing (5), realistic workloads (6),
+platform (7), and the same measurements on a production-sized image (8).
+Measurements only: the design built on them lives in
+[design.md](design.md).
 
 ## Setup
 

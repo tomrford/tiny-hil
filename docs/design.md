@@ -73,36 +73,32 @@ TI's Python and JavaScript scripting packages are thin clients of it.
 
 ## Measurements
 
-F280049C LaunchPad (on-board XDS110, 2-pin cJTAG), Windows. Measured with a
-raw websocket client and production-sized firmware, then rechecked with the
-Rust client (a since-removed benchmark example) on the RAM-loaded fixture. The Rust and Go
-clients measured the same on the same image; the 1024-word read took 64 ms
-there, against 41 ms with the production image. These are early spot
-checks: [access-findings.md](access-findings.md) has the full
-measurements (the 64 against 41 ms came from the target's SYSCLK).
+F280049C LaunchPad (on-board XDS110, 2-pin cJTAG, TCLK 14 MHz, SYSCLK
+100 MHz), Windows, DSLite 21.0. The full measurements, on small RAM images
+and on production firmware running from flash (which behaved the same), are
+in [access-findings.md](access-findings.md). What shapes the design:
 
-| Operation | Halted | Running |
-| --- | --- | --- |
-| Single read, sequential | 1.4–1.6 ms | 8–9 ms |
-| Single read, 50 pipelined | 1.0–1.3 ms/op | 1.1–1.5 ms/op |
-| Single write, 50 pipelined | – | 1.2–1.6 ms/op |
-| Block read, 1024 × 16-bit (5.5 → 14 MHz TCLK) | 52 → 34 ms | 60 → 41 ms |
-| 3.6 k-word RAM snapshot | – | 120 ms |
-| Spawn + configure + connect | ~2.5 s | |
-| Flash erase/program (~60 k words) | ~13 s | |
-
-- **Bottleneck:** the probe, a full-speed USB device behind 2-pin cJTAG. The
-  host language does not matter.
-- **Pipelining:** running-target accesses have ~8 ms latency but ~1.3 ms
-  throughput. The client pipelines concurrent requests. Coalescing nearby
-  reads into blocks is the query planner's job, not yet built; see
-  [access-findings.md](access-findings.md).
-- **Running access** does not halt the CPU (`UseLegacyStopMode=0`).
-- **Tearing:** 32-bit values tear while the firmware updates them, even when
-  read with `bitSize` 32. With the fixture flipping a `uint32_t` between
-  0x0000FFFF and 0x00010000 in a tight loop, 131–155 of 200 32-bit reads
-  were torn, against 90–103 of 200 for two separate 16-bit reads. Each word
-  is fetched separately, many CPU cycles apart.
+- **Cost:** a request costs about 1.05 ms of probe time plus about 34 µs per
+  word read (61 µs written, ~88 µs read from flash). Reading through a gap
+  of up to about 30 words is cheaper than a second request.
+- **One at a time:** DSLite runs requests strictly in order, without
+  overlap or priority. Single requests take 4.4–7.7 ms end to end; with 4
+  reads (or 16–32 writes) in flight the probe is never idle, and deeper
+  queues only add waiting. A request waits for everything queued before it.
+- **Order is kept:** replies and target accesses follow request order, so a
+  read queued after a write sees the written value.
+- **Nothing is atomic while running.** The probe reads words one at a time,
+  about 28.5 µs apart, even within a 32-bit or block read, so multi-word
+  values can tear. Separate requests sample about 1 ms apart.
+- **No load effect:** CPU, DMA, CLA and interrupt load did not change access
+  cost, and debug access did not measurably slow the firmware. Running
+  access does not halt the CPU (`UseLegacyStopMode=0`).
+- **Jitter** comes from DSLite: about every 500 ms one request takes 15 ms
+  longer.
+- **Memory map:** a `scripting.memory.read` touching an unmapped word fails
+  as a whole.
+- **Start-up:** spawn, configure and connect take about 2.5 s; programming
+  about 60 k words of flash about 13 s.
 
 ## Shape of the tool
 
@@ -143,14 +139,58 @@ measurements (the 64 against 41 ms came from the target's SYSCLK).
   enough to close slow loops for testing software logic, never a substitute
   for an accurate plant. Faster or more accurate plants belong on the target.
 
+## Access planning
+
+The probe does one thing at a time, and what a batch costs is mostly how
+many requests it takes. The daemon therefore plans every batch of accesses
+and keeps its own queue instead of handing requests straight to DSLite.
+
+- **Planner** (`plan`): a pure function from the values to read or write to
+  the requests that do it, plus where each value lands in the replies.
+  - Reads are sorted by address and merged into blocks. A gap between two
+    reads is read through when that costs less than another request
+    (about 30 words), but only where the gap lies inside memory the image
+    itself allocated, so unmapped words and unrelated registers are never
+    touched. Each gap is decided on its own, which is already the cheapest
+    plan.
+  - Blocks are capped in length (a few hundred words), so a large read
+    cannot hold up urgent requests for long.
+  - Writes merge only into contiguous runs, never across gaps. Bitfields
+    sharing a word are merged first, and only words some of whose bits no
+    write owns are read back (read-modify-write).
+- **Scheduler** (`session`): keeps only a few milliseconds of estimated work
+  queued in DSLite, enough to keep the probe busy, and holds the rest
+  itself, by priority: interactive `get` and `set` first, then `wait`
+  conditions, then simulation ticks, then bulk reads. Whenever DSLite has
+  room, every pending read is planned together, so requests from different
+  clients share blocks without any added wait. Requests touching the same
+  address keep their order, which DSLite's FIFO then preserves. A request
+  is never answered from one already in flight: a value is always sampled
+  after it was asked for.
+- **Tearing** is best effort. Each value is read once. A multi-word value
+  can tear if the firmware updates it in the ~28 µs between its words;
+  retrying until two reads agree would fail for values updated at kHz
+  rates, and agreement cannot tell a torn value from a real one anyway.
+  The odds are bounded instead: at most about the update rate × 28 µs per
+  word boundary (under 3 % at 1 kHz), and a torn `float` keeps the high
+  word (sign, exponent, top of the mantissa) of one real sample, so it is
+  within about 1 % of it. Integers that carry across a 16-bit boundary are
+  the bad case. Firmware that needs consistent multi-word values provides
+  them in its debug build, for example with a sequence counter.
+- **Layout is the biggest lever, and it is the firmware's.** Variables
+  next to each other in memory cost one request: grouping the signals a
+  test drives into one or two structs turns a tick of scattered reads and
+  writes into one block read and one block write.
+
 ## Modules
 
 | Module | Role |
 | --- | --- |
 | `dslite` | Spawn and supervise DSLite; pipelined websocket protocol; typed core commands. |
 | `symbols` | ELF and DWARF (via `object` and `gimli`) to variables, paths, layouts; value encode and decode with range checks. |
+| `plan` | Batches of reads and writes to DSLite requests: coalescing, gap read-through, block caps, read-modify-write. |
 | `config` | `tiny-hil.toml`: target, program, defaults, timeout, simulation. |
-| `session` | The start sequence, flashing, and the request scheduler. |
+| `session` | The start sequence, flashing, and the request scheduler (priorities, queued-work limit). |
 | `daemon` | Lockfile, IPC server, idle timeout. |
 | `cli` | Commands and output formatting. |
 | `sim` | The simulation model and its tick loop. |
@@ -173,11 +213,9 @@ measurements (the 64 against 41 ms came from the target's SYSCLK).
 1. **Rust port** of `dslite` and `symbols` (done): it matched the Go
    prototype's layout on the fixtures and a production image, and DSLite on
    hardware, before the prototype was removed.
-2. **Access research** on hardware ([access-research.md](access-research.md)):
-   cost, concurrency and consistency of probe access, before anything that
-   plans or schedules accesses is designed. Measured in
-   [access-findings.md](access-findings.md); the production-sized image is
-   still open.
+2. **Access research** on hardware (done): cost, concurrency and consistency
+   of probe access, on small RAM images and production firmware, in
+   [access-findings.md](access-findings.md).
 3. **Session, daemon and CLI:** `up`, `down`, `status`, `get`, `set`, `flash`,
    `reset` and `wait`, with `--json`.
 4. **Simulation** from `tiny-hil.toml`.

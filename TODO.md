@@ -20,8 +20,12 @@ Rough working list for early development.
       Yes, while running (`docs/access-findings.md` 4.1).
 - [x] Access cost, concurrency, memory regions and consistency: see
       [docs/access-findings.md](docs/access-findings.md).
-- [ ] The same measurements on a production-sized image (flash-resident,
-      symbols only), and with the probe unplugged mid-queue.
+- [x] The same on a production-sized image (flash-resident, symbols only,
+      CLA in use): costs, depth, ordering and load behaviour match the RAM
+      images, with no errors in about 263 000 requests
+      (`docs/access-findings.md` 8).
+- [ ] Probe unplugged mid-queue: do pending requests get replies, and does
+      DSLite recover?
 - [ ] XDS110 firmware: DSLite 21 asks for 3.0.0.43. What does that mean for
       older CCS installs on the same probe?
 - [ ] Do the macOS and Linux DSLite builds behave like Windows?
@@ -42,7 +46,6 @@ Rough working list for early development.
 - [ ] `wait` semantics: condition syntax, poll rate, timeout output.
 - [ ] Simulation model in `tiny-hil.toml`: blocks vs expressions, tick
       rate, which signals it owns.
-- [ ] Multi-word values tear while running. Options: read until two
-      consecutive reads agree, halt briefly for a consistent snapshot
-      (against the no-halt principle), or leave it to the firmware (a
-      sequence counter or double buffer). Decide what `get` reports.
+- [x] Multi-word values tear while running: best effort, read once, odds
+      documented (`docs/design.md`, Access planning). Still to decide:
+      whether `--json` reports each value's estimated sampling window.
