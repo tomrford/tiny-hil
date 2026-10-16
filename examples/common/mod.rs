@@ -33,7 +33,6 @@ pub struct Args {
     pub core: Option<String>,
     pub dslite: Option<PathBuf>,
     pub load: bool,
-    pub write: bool,
     pub probe: Option<u64>,
     pub scratch: Option<u64>,
     pub toggle: Option<String>,
@@ -56,7 +55,6 @@ impl Args {
             }
             match name {
                 "load" => args.load = true,
-                "write" => args.write = true,
                 _ => {
                     let value = words
                         .next()

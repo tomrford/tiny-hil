@@ -32,16 +32,17 @@ C2000 compiler on `PATH`.
 
 ### Hardware
 
-`examples/` holds tools that need a probe and target:
+`examples/bench.rs` measures access timings, checks writes and runs the
+32-bit tearing test. The fixture loads into RAM, so flash is left alone:
 
 ```sh
-# Symbols against DSLite's evaluator. The fixture loads into RAM, so flash
-# is left alone; --write also writes test patterns.
-cargo run --example symcheck -- --ccxml board.ccxml --program testdata/fixture.out --load --write
-
-# Access timings, write checks and the 32-bit tearing test.
 cargo run --release --example bench -- --ccxml board.ccxml --program testdata/fixture.out --load --scratch 0x9400 --toggle g_toggle
 ```
+
+It is temporary, and goes once the access research in
+[docs/access-research.md](docs/access-research.md) replaces it. Hardware
+checks are written for a question, run, and deleted; only their results
+stay, in `docs/`.
 
 ## Disclaimer
 

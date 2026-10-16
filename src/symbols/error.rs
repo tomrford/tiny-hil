@@ -108,6 +108,14 @@ pub enum SymbolsError {
     #[error("{path}: {value} is not an integer")]
     NotInteger { path: String, value: f64 },
 
+    #[error("{path}: {ty} has no enumerator {name:?} (has {names})")]
+    NoEnumerator {
+        path: String,
+        ty: String,
+        name: String,
+        names: String,
+    },
+
     #[error("{path}: cannot store {value} in {ty}")]
     Mismatch {
         path: String,

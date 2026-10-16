@@ -3,20 +3,22 @@
 Can a firmware's `.out` alone give an agent every variable by its C name?
 Yes, with one compiler flag. Measured October 2026 with TI C2000 code
 generation tools 22.6 LTS (EABI) and DSLite 21.0, on an F280049C LaunchPad,
-with `examples/symcheck.rs`.
+with a temporary cross-check tool that has since been removed.
 
 ## Results
 
 | Image | Variables | Scalar leaves | Layout vs DSLite | Integer values vs DSLite |
 | --- | --- | --- | --- | --- |
 | `testdata/fixture.out`, RAM-loaded, with test patterns written | 13 | 64 | 56/56 | 36/36 |
-| Production C28x + CLA firmware (~30 k words of code), DWARF 3 and DWARF 4 builds | 289 | 14,546 | 14,256/14,256 | 3,992/3,992 |
+| Production C28x + CLA firmware (~30 k words of code), DWARF 3 and DWARF 4 builds | 289 (218 now) | 14,546 | 14,256/14,256 | 3,992/3,992 |
 
 How these were checked:
 - **Scope:** layout and values were compared against DSLite's evaluator
   (`&(path)`, `sizeof(path)`, `path`) for globals and file statics.
   Function-scope variables (3 in the fixture, 91 in production) were
-  checked only against the Go prototype's layout, which matched.
+  checked only against the Go prototype's layout, which matched. 71 of the
+  91 were CLA scratchpad locals, which are no longer listed (see below),
+  hence 218 variables now.
 - **Counts:** scalar leaves are those of globals and file statics. The
   layout column leaves out bitfields, whose address DSLite cannot take.
 - **Bitfields:** compared by value after writing patterns.
@@ -71,11 +73,21 @@ How these were checked:
 - **Bitfield storage:** a bitfield is read and written through its own
   storage size (`DW_AT_byte_size` on the member, else its declared type),
   so a write touches only the units that hold it.
-- **Function-scope variables:** these include true statics and the locals
-  of stackless cores (CLA). The latter have fixed addresses in an overlaid
-  scratchpad: 63 of the 91 share an address with another. They are
-  resolvable and flagged `overlaid` when shared, but are only meaningful
-  while their function runs.
+- **CLA locals:** the CLA has no stack, so cl2000 gives its locals and
+  arguments fixed addresses in a `.scratchpad` section that functions
+  never live at the same time share. They appear in DWARF like statics,
+  but are only meaningful while their function runs, and one C name can
+  map to several entries: a struct passed by value gives the hidden
+  pointer, its saved copy and the struct copy, all named after the
+  parameter, and same-named locals in different blocks each get one.
+  - Real function statics, on the C28x and the CLA alike, always carry a
+    linkage name (`calls$1`); scratchpad locals never do. `symbols` lists
+    function-scope variables only if they have one. In the production
+    image that keeps 20 statics and drops 71 locals.
+  - CLA statics cannot have initialisers (cl2000 error #1547), so C
+    startup never writes them.
+  - This rule is cl2000's: other compilers (GCC) emit no linkage name for
+    C statics.
 
 ## DSLite evaluator limitations
 
@@ -102,8 +114,6 @@ Agents use the real C names: no alias layer is needed.
   in different blocks of one function. For those, cl2000 records a unique
   linkage name (`DW_AT_linkage_name`, `s_hits$2`), which the map file also
   shows, and the qualified name uses it: `fixture_blocks::s_hits$2`.
-  CLA locals have no linkage name, so same-named ones stay ambiguous. The
-  production image has three such pairs.
 - **Lookups** accept any form that matches exactly one variable, by name
   or by linkage name.
   Unqualified names prefer a global, then a unique static. Ambiguous names

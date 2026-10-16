@@ -20,14 +20,17 @@ real; only the inputs the user chooses to override change.
 
 - **Never halt the CPU at runtime.** All reads and writes happen while the
   target runs. The only halt is the one that follows loading or reset.
-- **Any variable, by its C name.** Every fixed-address variable in the
-  executable can be read and written: globals, file statics, function statics
-  and CLA variables. No map file, aliases or declarations are required.
+- **Any variable, by its C name.** Every variable with a fixed address can
+  be read and written: globals, file statics and function statics, on the
+  C28x and the CLA. CLA locals are not: they live in an overlaid scratchpad.
+  No map file, aliases or declarations are required.
 - **The firmware owns its debuggability.** If the firmware overwrites a value
   every cycle, a write from tiny-hil lasts until the next cycle. Making
   overrides stick (compiling out register reads, adding enable flags for
   tasks, neutering fast control loops) is done in the user's debug build
-  variant, not in tiny-hil.
+  variant, not in tiny-hil. tiny-hil documents exactly what it writes and
+  when; firmware that writes the same variables is a test setup error, not
+  something tiny-hil guards against.
 - **Scripts are shell scripts.** Tests are bash or PowerShell against a CLI
   with `--json` output, plus a blocking `wait` for conditions.
 - **One image per daemon.** The `.out` and `.ccxml` given to `up` are fixed
@@ -54,7 +57,8 @@ TI's Python and JavaScript scripting packages are thin clients of it.
   `scripting.target.{connect,reset,restart,run,halt,isHalted}`,
   `scripting.memory.{loadProgram,read,readOne,write}`,
   `scripting.symbols.{load,getAddress}`, `scripting.expressions.evaluate` and
-  `scripting.breakpoints.*`.
+  `scripting.breakpoints.*`. tiny-hil uses neither breakpoints nor the
+  evaluator.
 - **Inputs and versions:** it needs only a `.ccxml` and an ELF `.out`. The
   project's CCS version and build system don't matter. The `scripting.*` API
   exists only in CCS 20+: UniFlash 7.1's DSLite lacks it.
@@ -124,8 +128,12 @@ there, against 41 ms with the production image.
 - **Signals:** names resolve to address and type from the executable's DWARF,
   using the real C names. Reads and writes are by address, coalesced,
   pipelined and decoded locally. Values are range-checked against their C
-  type before they are written. C28x memory is addressed in 16-bit words; a
-  `float` spans two words, low word first.
+  type before they are written; enums read and write by enumerator name or
+  number. C28x memory is addressed in 16-bit words; a `float` spans two
+  words, low word first.
+- **Writes:** a whole value is one write, with no read. A bitfield shares
+  its words with other fields, so it is read, merged and written back; a
+  firmware write to those words in between is lost.
 - **Simulation:** slow, pseudo-real-time host-side models declared in
   `tiny-hil.toml`. Each tick reads outputs, steps the model and writes inputs.
   Over the probe this runs at tens to a couple of hundred hertz with jitter:
@@ -162,10 +170,13 @@ there, against 41 ms with the production image.
 1. **Rust port** of `dslite` and `symbols` (done): it matched the Go
    prototype's layout on the fixtures and a production image, and DSLite on
    hardware, before the prototype was removed.
-2. **Session, daemon and CLI:** `up`, `down`, `status`, `get`, `set`, `flash`,
+2. **Access research** on hardware ([access-research.md](access-research.md)):
+   cost, concurrency and consistency of probe access, before anything that
+   plans or schedules accesses is designed.
+3. **Session, daemon and CLI:** `up`, `down`, `status`, `get`, `set`, `flash`,
    `reset` and `wait`, with `--json`.
-3. **Simulation** from `tiny-hil.toml`.
-4. **Docs and recipes** for agents, shaped by real use.
+4. **Simulation** from `tiny-hil.toml`.
+5. **Docs and recipes** for agents, shaped by real use.
 
 Open points live in [TODO.md](../TODO.md).
 

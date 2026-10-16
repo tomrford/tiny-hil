@@ -4,7 +4,6 @@ use std::path::Path;
 
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::{Connection, DsliteError, NO_ARGS};
 
@@ -165,14 +164,6 @@ impl Core {
     /// target memory.
     pub async fn load_symbols(&self, path: &Path) -> Result<(), DsliteError> {
         self.command("symbols.load", (absolute(path)?,)).await
-    }
-
-    /// Evaluates a debugger expression. Only for cross-checks: DSLite never
-    /// answers for float-typed expressions.
-    pub async fn evaluate(&self, expression: &str) -> Result<Value, DsliteError> {
-        self.connection
-            .call("scripting.expressions.evaluate", (expression,))
-            .await
     }
 
     /// Reads `count` values of `bit_size` bits starting at `address`.

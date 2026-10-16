@@ -1,25 +1,40 @@
 //! Converting between memory units and C values.
 //!
-//! [`Image::scalar`] checks once that a location can be read and written as a
-//! value and returns a [`Scalar`]: the exact units to access plus how to
-//! interpret them. A `Scalar` is self-contained, so the memory layer can keep
-//! it without the image.
+//! [`Image::resolve`] checks once that a path names a value that can be read
+//! and written, and returns a [`Scalar`]: the exact units to access plus how
+//! to interpret them. A `Scalar` is self-contained, so the memory layer can
+//! keep it without the image. `decode` turns units read from the target into
+//! a [`Value`]; `encode` turns a value into a [`Write`].
 //!
 //! Memory is a slice of addressable units, lowest address first, one `u64`
 //! per unit. Multi-unit values are little-endian in units: the low 16-bit
 //! word sits at the lower address on C28x.
+//!
+//! Writes: a whole value is written as it is, in one access. A bitfield
+//! shares its units with neighbouring fields, so it is read, merged in
+//! ([`Write::apply`]) and written back. Anything the firmware writes to
+//! those units in between is lost. Keeping the firmware from writing the
+//! variables a test drives is up to the firmware's test build.
 
 use std::fmt;
 
-use super::types::{BitField, Encoding, TypeKind};
+use super::types::{BitField, Encoding, Enumerator, TypeKind};
 use super::{Image, Location, SymbolsError};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Bool(bool),
     Int(i64),
     Uint(u64),
     Float(f64),
+    /// A value of an enum type, with the name of the enumerator that has it.
+    /// C lets an enum hold values without a name.
+    Enum {
+        value: i128,
+        name: Option<String>,
+    },
+    /// An enumerator by name, to write into an enum.
+    Name(String),
 }
 
 impl fmt::Display for Value {
@@ -29,6 +44,12 @@ impl fmt::Display for Value {
             Self::Int(value) => write!(f, "{value}"),
             Self::Uint(value) => write!(f, "{value}"),
             Self::Float(value) => write!(f, "{value}"),
+            Self::Enum {
+                value,
+                name: Some(name),
+            } => write!(f, "{name} ({value})"),
+            Self::Enum { value, name: None } => write!(f, "{value}"),
+            Self::Name(name) => f.write_str(name),
         }
     }
 }
@@ -54,14 +75,17 @@ pub struct Scalar {
     pub units: usize,
     pub repr: Repr,
     pub bits: Option<BitField>,
+    /// The enumerators of an enum type; `None` for other types.
+    pub enumerators: Option<Vec<Enumerator>>,
     unit_bits: u32,
 }
 
-/// The result of encoding: units to write, and which of their bits the value
-/// owns. Whole values own every bit and can be written directly; bitfields
-/// need a read-modify-write, `(current & !mask) | units`.
+/// The result of encoding: units to write at `address`, and which of their
+/// bits the value owns. Whole values own every bit and are written directly;
+/// bitfields need a read-modify-write, `(current & !mask) | units`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Write {
+    pub address: u64,
     pub units: Vec<u64>,
     pub mask: Vec<u64>,
     partial: bool,
@@ -93,6 +117,12 @@ impl Write {
 }
 
 impl Image {
+    /// Resolves a path to a value that can be read and written, such as
+    /// `g_block.cal[2].gain`: [`Image::lookup`], then [`Image::scalar`].
+    pub fn resolve(&self, path: &str) -> Result<Scalar, SymbolsError> {
+        self.scalar(&self.lookup(path)?)
+    }
+
     /// Checks that a location holds a value this codec can read and write.
     pub fn scalar(&self, location: &Location) -> Result<Scalar, SymbolsError> {
         let ty = self.ty(location.ty);
@@ -131,6 +161,10 @@ impl Image {
             },
             _ => return Err(not_scalar()),
         };
+        let enumerators = match &ty.kind {
+            TypeKind::Enum { enumerators, .. } => Some(enumerators.clone()),
+            _ => None,
+        };
         Ok(Scalar {
             path: location.path.clone(),
             type_name: self.type_name(location.ty),
@@ -138,6 +172,7 @@ impl Image {
             units: units as usize,
             repr,
             bits: location.bits,
+            enumerators,
             unit_bits: self.unit_bits,
         })
     }
@@ -157,7 +192,7 @@ impl Scalar {
         if let Some(bits) = self.bits {
             raw = raw >> bits.offset & mask(bits.size);
         }
-        Ok(match self.repr {
+        let value = match self.repr {
             Repr::Bool => Value::Bool(raw != 0),
             Repr::Unsigned(_) => Value::Uint(raw),
             Repr::Signed(width) => {
@@ -166,16 +201,37 @@ impl Scalar {
             }
             Repr::Float32 => Value::Float(f64::from(f32::from_bits(raw as u32))),
             Repr::Float64 => Value::Float(f64::from_bits(raw)),
-        })
+        };
+        let Some(enumerators) = &self.enumerators else {
+            return Ok(value);
+        };
+        let value = match value {
+            Value::Int(value) => i128::from(value),
+            Value::Uint(value) => i128::from(value),
+            other => return Ok(other),
+        };
+        let name = enumerators
+            .iter()
+            .find(|enumerator| enumerator.value == value)
+            .map(|enumerator| enumerator.name.clone());
+        Ok(Value::Enum { value, name })
     }
 
     /// Encodes a value that fits the C type: integers in range, floats into
     /// integer types only when integral. Booleans write 0 or 1 into any
-    /// integer.
-    pub fn encode(&self, value: Value) -> Result<Write, SymbolsError> {
+    /// integer. Enums take an enumerator name or any integer in range.
+    pub fn encode(&self, value: &Value) -> Result<Write, SymbolsError> {
+        let named;
+        let value = match value {
+            Value::Name(name) => {
+                named = self.enumerator(name)?;
+                &named
+            }
+            value => value,
+        };
         let mut raw = match self.repr {
             Repr::Bool => match value {
-                Value::Bool(value) => u64::from(value),
+                Value::Bool(value) => u64::from(*value),
                 _ => self.integer(0, 1, 1, value)?,
             },
             Repr::Signed(width) => {
@@ -191,6 +247,7 @@ impl Scalar {
             raw <<= bits.offset;
         }
         Ok(Write {
+            address: self.address,
             units: self.split(raw),
             mask: self.split(owned),
             partial: self.bits.is_some(),
@@ -198,11 +255,50 @@ impl Scalar {
         })
     }
 
-    fn integer(&self, min: i128, max: i128, width: u32, value: Value) -> Result<u64, SymbolsError> {
-        let wide = match value {
+    /// The enumerator with this name, as a value to encode.
+    fn enumerator(&self, name: &str) -> Result<Value, SymbolsError> {
+        let Some(enumerators) = &self.enumerators else {
+            return Err(self.mismatch(&Value::Name(name.to_owned())));
+        };
+        enumerators
+            .iter()
+            .find(|enumerator| enumerator.name == name)
+            .map(|enumerator| Value::Enum {
+                value: enumerator.value,
+                name: Some(enumerator.name.clone()),
+            })
+            .ok_or_else(|| SymbolsError::NoEnumerator {
+                path: self.path.clone(),
+                ty: self.type_name.clone(),
+                name: name.to_owned(),
+                names: enumerators
+                    .iter()
+                    .map(|enumerator| enumerator.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            })
+    }
+
+    fn mismatch(&self, value: &Value) -> SymbolsError {
+        SymbolsError::Mismatch {
+            path: self.path.clone(),
+            ty: self.type_name.clone(),
+            value: value.to_string(),
+        }
+    }
+
+    fn integer(
+        &self,
+        min: i128,
+        max: i128,
+        width: u32,
+        value: &Value,
+    ) -> Result<u64, SymbolsError> {
+        let wide = match *value {
             Value::Bool(value) => i128::from(value),
             Value::Int(value) => i128::from(value),
             Value::Uint(value) => i128::from(value),
+            Value::Enum { value, .. } => value,
             Value::Float(value) if value.fract() == 0.0 => value as i128,
             Value::Float(value) => {
                 return Err(SymbolsError::NotInteger {
@@ -210,6 +306,7 @@ impl Scalar {
                     value,
                 });
             }
+            Value::Name(_) => return Err(self.mismatch(value)),
         };
         if wide < min || wide > max {
             return Err(SymbolsError::OutOfRange {
@@ -223,17 +320,13 @@ impl Scalar {
         Ok(wide as u64 & mask(width))
     }
 
-    fn float(&self, value: Value) -> Result<u64, SymbolsError> {
-        let float = match value {
+    fn float(&self, value: &Value) -> Result<u64, SymbolsError> {
+        let float = match *value {
             Value::Float(value) => value,
             Value::Int(value) => value as f64,
             Value::Uint(value) => value as f64,
-            Value::Bool(_) => {
-                return Err(SymbolsError::Mismatch {
-                    path: self.path.clone(),
-                    ty: self.type_name.clone(),
-                    value: value.to_string(),
-                });
+            Value::Bool(_) | Value::Enum { .. } | Value::Name(_) => {
+                return Err(self.mismatch(value));
             }
         };
         if self.repr == Repr::Float64 {
@@ -287,6 +380,7 @@ mod tests {
             units,
             repr,
             bits,
+            enumerators: None,
             unit_bits: 16,
         }
     }
@@ -299,10 +393,10 @@ mod tests {
             Value::Uint(0xFFFF_FFFF)
         );
         assert_eq!(
-            wide.encode(Value::Uint(0xFFFF_FFFF)).unwrap().units,
+            wide.encode(&Value::Uint(0xFFFF_FFFF)).unwrap().units,
             [0xFFFF, 0xFFFF]
         );
-        assert!(wide.encode(Value::Int(-1)).is_err());
+        assert!(wide.encode(&Value::Int(-1)).is_err());
     }
 
     #[test]
@@ -314,7 +408,7 @@ mod tests {
             storage: 1,
         };
         let flag = scalar(Repr::Unsigned(1), 1, Some(bits));
-        let write = flag.encode(Value::Bool(true)).unwrap();
+        let write = flag.encode(&Value::Bool(true)).unwrap();
         assert!(write.is_partial());
         assert_eq!(
             (write.units.as_slice(), write.mask.as_slice()),
@@ -333,9 +427,9 @@ mod tests {
             storage: 1,
         };
         let field = scalar(Repr::Signed(5), 1, Some(bits));
-        let write = field.encode(Value::Int(-16)).unwrap();
+        let write = field.encode(&Value::Int(-16)).unwrap();
         assert_eq!(write.units, [0b1000_0000]);
         assert_eq!(field.decode(&write.units).unwrap(), Value::Int(-16));
-        assert!(field.encode(Value::Int(16)).is_err());
+        assert!(field.encode(&Value::Int(16)).is_err());
     }
 }

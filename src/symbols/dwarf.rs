@@ -85,9 +85,15 @@ pub(super) fn parse(data: &[u8]) -> Result<Image, SymbolsError> {
         let Some(name) = builder.name(candidate.unit, &entry)? else {
             continue;
         };
-        let linkage_name = builder
-            .string(candidate.unit, &entry, dw::DW_AT_linkage_name)?
-            .filter(|linkage| *linkage != name);
+        let linkage_name = builder.string(candidate.unit, &entry, dw::DW_AT_linkage_name)?;
+        // cl2000 gives every function static a linkage name (`calls$1`).
+        // Function-scope variables without one are the locals and arguments
+        // of a stackless core (the CLA), placed in a scratchpad that other
+        // functions overlay: only meaningful while their function runs.
+        if matches!(candidate.scope, Scope::Function { .. }) && linkage_name.is_none() {
+            continue;
+        }
+        let linkage_name = linkage_name.filter(|linkage| *linkage != name);
         let Some(address) = fixed_address(&entry, unit.header.address_size()) else {
             continue;
         };
@@ -100,20 +106,10 @@ pub(super) fn parse(data: &[u8]) -> Result<Image, SymbolsError> {
             ty: builder
                 .type_of(candidate.unit, &entry)
                 .map_err(|err| err.to_string()),
-            overlaid: false,
         });
     }
     let types = builder.finish();
     names::qualify(&mut variables);
-
-    let mut sharing: HashMap<u64, usize> = HashMap::new();
-    for variable in &variables {
-        *sharing.entry(variable.address).or_default() += 1;
-    }
-    for variable in &mut variables {
-        variable.overlaid =
-            matches!(variable.scope, Scope::Function { .. }) && sharing[&variable.address] > 1;
-    }
     variables.sort_by(|a, b| {
         a.address
             .cmp(&b.address)

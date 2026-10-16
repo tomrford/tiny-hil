@@ -139,7 +139,6 @@ mod tests {
             scope,
             address: 0,
             ty: Ok(TypeId(0)),
-            overlaid: false,
         }
     }
 
@@ -196,8 +195,7 @@ mod tests {
             linked("calls", "calls$1"),
             linked("hits", "hits$2"),
             linked("hits", "hits$3"),
-            // Locals of a stackless core have no linkage name: they stay
-            // ambiguous.
+            // Without linkage names to tell them apart, names stay as they are.
             variable("v", function("a.c", "pwm")),
             variable("v", function("a.c", "pwm")),
         ];

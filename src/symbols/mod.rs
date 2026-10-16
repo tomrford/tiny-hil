@@ -2,7 +2,7 @@
 //! types, using the executable's DWARF debug information.
 //!
 //! Every variable with a fixed address is visible: globals, file-scope
-//! statics, function-scope statics and the locals of stackless cores (CLA).
+//! statics and function-scope statics, including those of the C2000 CLA.
 //! Stack and register locals are not. Paths use C syntax from a variable,
 //! `block.cal[2].gain`; statics are qualified by their file or function,
 //! `timer.c::ticks`, `tick::calls` (see `names.rs`).
@@ -52,11 +52,6 @@ pub struct Variable {
     /// take part in name resolution, so a name always means the same
     /// variable.
     pub ty: Result<TypeId, String>,
-    /// A function-scope variable sharing its address with another. Compilers
-    /// place the locals of stackless cores (such as the C2000 CLA) in an
-    /// overlaid scratchpad, so the value only means something while that
-    /// function runs.
-    pub overlaid: bool,
 }
 
 /// Where a variable is visible in C. Files are compile unit paths as the
@@ -283,7 +278,6 @@ mod tests {
             scope,
             address: 0x100,
             ty,
-            overlaid: false,
         }
     }
 
