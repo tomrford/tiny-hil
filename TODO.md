@@ -30,14 +30,14 @@ Rough working list for early development.
 
 ## Design
 
-- [ ] Defaults vs C startup: values written at the entry point are
-      overwritten by `.bss` zeroing and `.data` init. DSLite's
-      `loadProgram` and `restart` already run to `main` by default
-      (`AutoRunToLabelOnRestart`; `AutoRunToLabelOnReset` for reset), so
-      `up` can write defaults when they return. Decide whether to expose
-      the label (`AutoRunToLabelName`) for firmware that initialises in
-      `main`. A `main` that is the entry point never halts there: the
-      examples turn the setting off.
+- [x] Defaults vs C startup: DSLite's `loadProgram` and `restart` run to
+      `main` by default and reply once halted there, after C startup, so
+      `up` writes defaults then (with a timeout). Confirmed on the fixture,
+      whose startup code sets a marker before `main`.
+- [ ] Expose the run-to label (`AutoRunToLabelName`) in `tiny-hil.toml`
+      for firmware that initialises variables in `main` before its loop?
+      `AutoRunToLabelOnReset` is off by default: `up` should restart, not
+      reset, or turn it on.
 - [ ] Flash fingerprint: how to tell cheaply that the target already holds
       the image.
 - [ ] Lockfile location on each OS.

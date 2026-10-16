@@ -16,7 +16,7 @@ checked on hardware; the session, daemon and CLI are next. The design is in
 - A Code Composer Studio 20 or later install, which provides `DSLite`. The
   CCS version used to build your firmware does not matter. Only the `.out`
   and a `.ccxml` target configuration are needed.
-- Firmware built with `--symdebug:dwarf` (DWARF 3 or 4).
+- Firmware built with `--symdebug:dwarf --symdebug:dwarf_version=4`.
 - The debug probe's USB drivers, installed by CCS.
 
 ## Development
@@ -27,9 +27,8 @@ cargo clippy -- -D warnings
 cargo fmt --check
 ```
 
-The fixtures in `testdata` are rebuilt with `build.sh`, which needs TI's
-C2000 compiler on `PATH`. The tests expect identical answers from the
-DWARF 3 and DWARF 4 builds.
+The fixture in `testdata` is rebuilt with `build.sh`, which needs TI's
+C2000 compiler on `PATH`.
 
 ### Hardware
 
@@ -38,10 +37,10 @@ DWARF 3 and DWARF 4 builds.
 ```sh
 # Symbols against DSLite's evaluator. The fixture loads into RAM, so flash
 # is left alone; --write also writes test patterns.
-cargo run --example symcheck -- --ccxml board.ccxml --program testdata/fixture-dwarf3.out --load --write
+cargo run --example symcheck -- --ccxml board.ccxml --program testdata/fixture.out --load --write
 
 # Access timings, write checks and the 32-bit tearing test.
-cargo run --release --example bench -- --ccxml board.ccxml --program testdata/fixture-dwarf3.out --load --scratch 0x9400 --toggle g_toggle
+cargo run --release --example bench -- --ccxml board.ccxml --program testdata/fixture.out --load --scratch 0x9400 --toggle g_toggle
 ```
 
 ## Disclaimer

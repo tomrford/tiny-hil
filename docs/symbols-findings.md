@@ -9,7 +9,7 @@ with `examples/symcheck.rs`.
 
 | Image | Variables | Scalar leaves | Layout vs DSLite | Integer values vs DSLite |
 | --- | --- | --- | --- | --- |
-| `testdata/fixture-dwarf3.out` and `-dwarf4.out`, RAM-loaded, with test patterns written | 12 | 63 | 55/55 | 35/35 |
+| `testdata/fixture.out`, RAM-loaded, with test patterns written | 13 | 64 | 56/56 | 36/36 |
 | Production C28x + CLA firmware (~30 k words of code), DWARF 3 and DWARF 4 builds | 289 | 14,546 | 14,256/14,256 | 3,992/3,992 |
 
 How these were checked:
@@ -23,26 +23,29 @@ How these were checked:
 - **Floats:** checked by inspection instead (see the DSLite limitations
   below).
 - **Speed:** resolution needs no target or DSLite; parsing the production
-  image takes about 50 ms (DWARF 3) or 130 ms (DWARF 4).
+  image takes about 130 ms.
 - **Go prototype:** before it was removed, the Rust reader's full layout
   listing matched the Go prototype's on every variable Go could type (278
   in production) and added the 11 Go skipped.
 
 ## Build requirements
 
-- **`--symdebug:dwarf`**, DWARF 3 or 4.
-  - With DWARF 4, cl2000 moves types into `.debug_types` type units, which
-    are read through `gimli`. The DWARF 3 and DWARF 4 builds of the fixture
-    and of the production image give identical layouts.
-  - TI's precompiled runtime library uses type units even in a DWARF 3
-    image; its 11 variables (such as `errno` and `_ctypes_`) resolve.
-    Go's `debug/dwarf` cannot follow type units, which is why the Go
-    prototype required DWARF 3 and skipped these.
-- **Code generation.** At `-Ooff`, enabling DWARF changed generated code
-  by 2 words in one file; data layout was identical. Use it for a dedicated
-  build variant, not as proof that release code is unchanged.
-- **Image size.** The `.out` grows from about 260 KB to about 870 KB with
-  DWARF 3, or 500 KB with DWARF 4. Debug info is not loaded to the target.
+- **`--symdebug:dwarf --symdebug:dwarf_version=4`.** Only DWARF 4 is
+  supported and tested.
+  - cl2000 moves types into `.debug_types` type units, which are read
+    through `gimli`. TI's precompiled runtime library uses type units too;
+    its 11 variables (such as `errno` and `_ctypes_`) resolve.
+  - The production image was also built with DWARF 3 for comparison: every
+    variable had the same address and layout. The Go prototype needed
+    DWARF 3, as Go's `debug/dwarf` cannot follow type units, and skipped
+    the runtime library's variables.
+- **Code generation.** At `-Ooff`, enabling DWARF 3 changed generated code
+  by 2 words in one file against the release build without debug info;
+  data layout was identical. DWARF 4 was not compared against the release
+  build. Use it for a dedicated build variant, not as proof that release
+  code is unchanged.
+- **Image size.** The `.out` grows from about 260 KB to about 500 KB (870
+  KB with DWARF 3). Debug info is not loaded to the target.
 
 ## TI DWARF specifics handled by `symbols`
 
@@ -57,7 +60,7 @@ How these were checked:
 - **Pointer size:** pointer types carry no `DW_AT_byte_size`; it is taken
   from the ELF address size (2 units on C28x).
 - **Bitfields:** use `DW_AT_bit_offset`, counted from the most significant
-  bit of the storage unit, in both DWARF 3 and DWARF 4 output. They are
+  bit of the storage unit, in both DWARF 3 and DWARF 4 output from cl2000. They are
   converted to an LSB offset; hardware writes and reads agree with DSLite.
   The DWARF 4 `DW_AT_data_bit_offset` form is handled but not yet seen from
   cl2000.

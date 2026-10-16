@@ -1,6 +1,7 @@
 /* Test fixture: one of each C shape the symbols resolver must handle, and a
  * main loop for the hardware examples. Built for C28x by build.sh; it loads
- * into RAM and runs without the C runtime. */
+ * into RAM and runs without the C runtime. fixture_start.asm stands in for
+ * the C startup code: it calls fixture_init, then main. */
 
 typedef unsigned int u16; /* int is 16-bit on C28x */
 typedef unsigned long u32;
@@ -98,6 +99,16 @@ u16 fixture_blocks(u16 select)
         static u16 s_hits;
         return ++s_hits;
     }
+}
+
+/* Set before main, as C startup initialises data. After a load, DSLite runs
+ * to main, so a debugger sees it already set. */
+#define STARTED 0x5A5AU
+u16 g_started;
+
+void fixture_init(void)
+{
+    g_started = STARTED;
 }
 
 int main(void)

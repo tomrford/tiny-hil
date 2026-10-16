@@ -93,9 +93,9 @@ there, against 41 ms with the production image.
 - **Running access** does not halt the CPU (`UseLegacyStopMode=0`).
 - **Tearing:** 32-bit values tear while the firmware updates them, even when
   read with `bitSize` 32. With the fixture flipping a `uint32_t` between
-  0x0000FFFF and 0x00010000 in a tight loop, 155 of 200 32-bit reads were
-  torn, against 90 of 200 for two separate 16-bit reads. Each word is
-  fetched separately, many CPU cycles apart.
+  0x0000FFFF and 0x00010000 in a tight loop, 131–155 of 200 32-bit reads
+  were torn, against 90–103 of 200 for two separate 16-bit reads. Each word
+  is fetched separately, many CPU cycles apart.
 
 ## Shape of the tool
 
@@ -112,10 +112,13 @@ there, against 41 ms with the production image.
   CCS 20+ install. Startup checks `scripting.versionInfo`.
 - **Start sequence (`up`):**
   1. Spawn DSLite, configure from the `.ccxml`, connect, parse the `.out`.
-  2. Flash if the image differs from the target, or if forced. By default
-     DSLite's `loadProgram` and `restart` then run to `main`
-     (`AutoRunToLabelOnRestart`, label `AutoRunToLabelName`) and reply only
-     once the core halts there, so C startup has already run.
+  2. Flash if the image differs from the target, or if forced; otherwise
+     restart. Either way DSLite then runs to `main`
+     (`AutoRunToLabelOnRestart`, on by default, label `AutoRunToLabelName`)
+     and replies only once the core halts there. C startup has run, so
+     `.bss` zeroing and `.data` initialisation cannot overwrite what is
+     written next. This step has a timeout: firmware that never reaches
+     `main` (a reset loop, a failed boot check) would never reply.
   3. Write the configured defaults.
   4. Run.
 - **Signals:** names resolve to address and type from the executable's DWARF,
@@ -143,7 +146,8 @@ there, against 41 ms with the production image.
 
 ## Preparing a firmware project
 
-1. **Symbols:** build with DWARF (`--symdebug:dwarf` for TI cl2000).
+1. **Symbols:** build with DWARF 4 (`--symdebug:dwarf
+   --symdebug:dwarf_version=4` for TI cl2000).
 2. **Target config:** provide a `.ccxml` for the board's probe. Raising TCLK
    (e.g. 14 MHz) helps throughput.
 3. **Debug build variant** (for example a CMake target):

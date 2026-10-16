@@ -1,4 +1,4 @@
---entry_point=main
+--entry_point=_c_int00
 -stack 0x100
 MEMORY
 {

@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use tiny_hil::dslite::{Core, Debugger, Process};
 
+/// Covers the program load and the run to `main` that follows it.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// Prints an error readably instead of as `Debug`.
@@ -100,7 +103,7 @@ pub struct Target {
 impl Target {
     /// Starts DSLite, configures the target and connects the core, then
     /// loads the program (`--load`) or only its symbols. The core is left
-    /// halted.
+    /// halted: at `main` after a load.
     pub async fn open(args: &Args) -> Result<Self> {
         let path = match &args.dslite {
             Some(path) => path.clone(),
@@ -121,12 +124,17 @@ impl Target {
         };
         let core = debugger.open_core(&name).await?;
         timed("connect", core.connect()).await?;
-        // By default a load or restart also runs to `main` and only returns
-        // once it halts there, which never happens if `main` is the entry
-        // point and its loop does not pass its first instruction again.
-        core.set_setting("AutoRunToLabelOnRestart", false).await?;
         if args.load {
-            timed("load program", core.load_program(&args.program)).await?;
+            // A load also runs to `main` (DSLite's AutoRunToLabelOnRestart)
+            // and only returns once the core halts there.
+            let load = tokio::time::timeout(LOAD_TIMEOUT, core.load_program(&args.program));
+            match timed("load program, run to main", load).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    let secs = LOAD_TIMEOUT.as_secs();
+                    return Err(format!("load did not halt at main within {secs} s").into());
+                }
+            }
         } else {
             timed("load symbols", core.load_symbols(&args.program)).await?;
         }

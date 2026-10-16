@@ -1,17 +1,13 @@
-//! The fixtures are testdata/fixture.c built by testdata/build.sh with TI's
-//! C2000 compiler, once with DWARF 3 and once with DWARF 4 type units. Both
-//! must give the same answers. Expected offsets follow C28x layout: 16-bit
+//! The fixture is testdata/fixture.c built by testdata/build.sh with TI's
+//! C2000 compiler and DWARF 4, so types come from type units. Expected offsets follow C28x layout: 16-bit
 //! units, 32-bit values aligned to even addresses.
 
 use tiny_hil::symbols::{Encoding, Image, Repr, Scalar, Scope, TypeKind, Value};
 
-const FIXTURES: [&str; 2] = ["testdata/fixture-dwarf3.out", "testdata/fixture-dwarf4.out"];
+const FIXTURE: &str = "testdata/fixture.out";
 
-fn each_fixture(check: impl Fn(&Image)) {
-    for path in FIXTURES {
-        let image = Image::open(path).unwrap_or_else(|err| panic!("{path}: {err}"));
-        check(&image);
-    }
+fn fixture() -> Image {
+    Image::open(FIXTURE).unwrap_or_else(|err| panic!("{FIXTURE}: {err}"))
 }
 
 fn lookup(image: &Image, path: &str) -> tiny_hil::symbols::Location {
@@ -30,268 +26,258 @@ fn scalar(image: &Image, path: &str) -> Scalar {
 /// the least significant bit.
 #[test]
 fn layout_follows_c28x_rules() {
-    each_fixture(|image| {
-        let block = lookup(image, "g_block");
-        assert_eq!(image.ty(block.ty).size, 42);
-        for (path, offset, size, bits) in [
-            ("g_block.count", 0, 1, None),
-            ("g_block.total", 2, 2, None),
-            ("g_block.delta", 4, 1, None),
-            ("g_block.stamp", 6, 4, None),
-            ("g_block.cal[2].offset", 20, 2, None),
-            ("g_block.grid[1][2]", 32, 2, None),
-            ("g_block.bits.low", 34, 1, Some((0, 3))),
-            ("g_block.bits.mid", 34, 1, Some((3, 5))),
-            ("g_block.bits.high", 34, 1, Some((8, 8))),
-            ("g_block.bits.word", 35, 1, None),
-            ("g_block.word.raw", 36, 2, None),
-            ("g_block.word.value", 36, 2, None),
-            ("g_block.mode", 38, 1, None),
-            ("g_block.ptr", 40, 2, None),
-        ] {
-            let location = lookup(image, path);
-            assert_eq!(location.address - block.address, offset, "{path}");
-            assert_eq!(image.ty(location.ty).size, size, "{path}");
-            let got = location.bits.map(|bits| (bits.offset, bits.size));
-            assert_eq!(got, bits, "{path}");
-        }
-    });
+    let image = &fixture();
+    let block = lookup(image, "g_block");
+    assert_eq!(image.ty(block.ty).size, 42);
+    for (path, offset, size, bits) in [
+        ("g_block.count", 0, 1, None),
+        ("g_block.total", 2, 2, None),
+        ("g_block.delta", 4, 1, None),
+        ("g_block.stamp", 6, 4, None),
+        ("g_block.cal[2].offset", 20, 2, None),
+        ("g_block.grid[1][2]", 32, 2, None),
+        ("g_block.bits.low", 34, 1, Some((0, 3))),
+        ("g_block.bits.mid", 34, 1, Some((3, 5))),
+        ("g_block.bits.high", 34, 1, Some((8, 8))),
+        ("g_block.bits.word", 35, 1, None),
+        ("g_block.word.raw", 36, 2, None),
+        ("g_block.word.value", 36, 2, None),
+        ("g_block.mode", 38, 1, None),
+        ("g_block.ptr", 40, 2, None),
+    ] {
+        let location = lookup(image, path);
+        assert_eq!(location.address - block.address, offset, "{path}");
+        assert_eq!(image.ty(location.ty).size, size, "{path}");
+        let got = location.bits.map(|bits| (bits.offset, bits.size));
+        assert_eq!(got, bits, "{path}");
+    }
 }
 
 #[test]
 fn recursive_and_flexible_types() {
-    each_fixture(|image| {
-        // A struct that points to its own type.
-        let nodes = lookup(image, "g_nodes");
-        assert_eq!(image.type_name(nodes.ty), "node_t[2]");
-        let next = lookup(image, "g_nodes[1].next");
-        assert_eq!(next.address - nodes.address, 4);
-        assert_eq!(image.type_name(next.ty), "node *");
-        assert_eq!(image.leaves("g_nodes").unwrap().len(), 4);
+    let image = &fixture();
+    // A struct that points to its own type.
+    let nodes = lookup(image, "g_nodes");
+    assert_eq!(image.type_name(nodes.ty), "node_t[2]");
+    let next = lookup(image, "g_nodes[1].next");
+    assert_eq!(next.address - nodes.address, 4);
+    assert_eq!(image.type_name(next.ty), "node *");
+    assert_eq!(image.leaves("g_nodes").unwrap().len(), 4);
 
-        // A flexible array member has no leaves and indexes without a bound.
-        let log = lookup(image, "g_log");
-        assert_eq!(image.type_name(lookup(image, "g_log.data").ty), "u16[]");
-        assert_eq!(image.leaves("g_log").unwrap().len(), 1);
-        assert_eq!(lookup(image, "g_log.data[3]").address - log.address, 4);
-    });
+    // A flexible array member has no leaves and indexes without a bound.
+    let log = lookup(image, "g_log");
+    assert_eq!(image.type_name(lookup(image, "g_log.data").ty), "u16[]");
+    assert_eq!(image.leaves("g_log").unwrap().len(), 1);
+    assert_eq!(lookup(image, "g_log.data[3]").address - log.address, 4);
 }
 
 #[test]
 fn signed_bitfields_and_wide_values() {
-    each_fixture(|image| {
-        let delta = scalar(image, "g_sbits.delta");
-        assert_eq!((delta.units, delta.repr), (1, Repr::Signed(5)));
-        assert_eq!(delta.decode(&[0xFFFF]).unwrap(), Value::Int(-1));
-        let write = delta.encode(Value::Int(-16)).unwrap();
-        assert_eq!(write.apply(&[0xFFE0]).unwrap(), [0xFFF0]);
-        let rest = lookup(image, "g_sbits.rest");
-        assert_eq!(
-            rest.bits.map(|bits| (bits.offset, bits.size)),
-            Some((5, 11))
-        );
+    let image = &fixture();
+    let delta = scalar(image, "g_sbits.delta");
+    assert_eq!((delta.units, delta.repr), (1, Repr::Signed(5)));
+    assert_eq!(delta.decode(&[0xFFFF]).unwrap(), Value::Int(-1));
+    let write = delta.encode(Value::Int(-16)).unwrap();
+    assert_eq!(write.apply(&[0xFFE0]).unwrap(), [0xFFF0]);
+    let rest = lookup(image, "g_sbits.rest");
+    assert_eq!(
+        rest.bits.map(|bits| (bits.offset, bits.size)),
+        Some((5, 11))
+    );
 
-        let toggle = scalar(image, "g_toggle");
-        assert_eq!((toggle.units, toggle.repr), (2, Repr::Unsigned(32)));
-        assert_eq!(
-            toggle.decode(&[0xFFFF, 0x0000]).unwrap(),
-            Value::Uint(0xFFFF)
-        );
-    });
+    let toggle = scalar(image, "g_toggle");
+    assert_eq!((toggle.units, toggle.repr), (2, Repr::Unsigned(32)));
+    assert_eq!(
+        toggle.decode(&[0xFFFF, 0x0000]).unwrap(),
+        Value::Uint(0xFFFF)
+    );
 }
 
 /// Statics of one name in two blocks of one function are both listed, but
 /// cannot be told apart by name yet (see TODO.md).
 #[test]
 fn block_statics_are_ambiguous() {
-    each_fixture(|image| {
-        let hits: Vec<_> = image
-            .variables
-            .iter()
-            .filter(|variable| variable.name == "s_hits")
-            .collect();
-        assert_eq!(hits.len(), 2);
-        assert_ne!(hits[0].address, hits[1].address);
-        for name in ["s_hits", "fixture_blocks::s_hits"] {
-            let err = image.lookup(name).expect_err(name).to_string();
-            assert!(err.contains("ambiguous"), "{name}: {err}");
-        }
-    });
+    let image = &fixture();
+    let hits: Vec<_> = image
+        .variables
+        .iter()
+        .filter(|variable| variable.name == "s_hits")
+        .collect();
+    assert_eq!(hits.len(), 2);
+    assert_ne!(hits[0].address, hits[1].address);
+    for name in ["s_hits", "fixture_blocks::s_hits"] {
+        let err = image.lookup(name).expect_err(name).to_string();
+        assert!(err.contains("ambiguous"), "{name}: {err}");
+    }
 }
 
 #[test]
 fn variables_have_scopes() {
-    each_fixture(|image| {
-        assert_eq!(image.unit_bits, 16);
-        let unsupported: Vec<_> = image.variables.iter().filter(|v| v.ty.is_err()).collect();
-        assert!(unsupported.is_empty(), "{unsupported:?}");
-        for (name, scope) in [
-            ("g_block", Scope::Global),
-            ("g_shared", Scope::Global),
-            (
-                "fixture.c::s_counter",
-                Scope::File {
-                    file: "fixture.c".to_owned(),
-                },
-            ),
-            (
-                "fixture_tick::s_calls",
-                Scope::Function {
-                    file: "fixture.c".to_owned(),
-                    function: "fixture_tick".to_owned(),
-                },
-            ),
-        ] {
-            let variable = image
-                .variable(name)
-                .unwrap_or_else(|err| panic!("{name}: {err}"));
-            assert_eq!(variable.scope, scope, "{name}");
-            assert_eq!(variable.qualified_name, name);
-        }
-        // Unqualified names find a unique static.
-        assert_eq!(
-            image.variable("s_counter").unwrap().scope,
+    let image = &fixture();
+    assert_eq!(image.unit_bits, 16);
+    let unsupported: Vec<_> = image.variables.iter().filter(|v| v.ty.is_err()).collect();
+    assert!(unsupported.is_empty(), "{unsupported:?}");
+    for (name, scope) in [
+        ("g_block", Scope::Global),
+        ("g_shared", Scope::Global),
+        (
+            "fixture.c::s_counter",
             Scope::File {
-                file: "fixture.c".to_owned()
-            }
-        );
-    });
+                file: "fixture.c".to_owned(),
+            },
+        ),
+        (
+            "fixture_tick::s_calls",
+            Scope::Function {
+                file: "fixture.c".to_owned(),
+                function: "fixture_tick".to_owned(),
+            },
+        ),
+    ] {
+        let variable = image
+            .variable(name)
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_eq!(variable.scope, scope, "{name}");
+        assert_eq!(variable.qualified_name, name);
+    }
+    // Unqualified names find a unique static.
+    assert_eq!(
+        image.variable("s_counter").unwrap().scope,
+        Scope::File {
+            file: "fixture.c".to_owned()
+        }
+    );
 }
 
 #[test]
 fn types_keep_names_and_qualifiers() {
-    each_fixture(|image| {
-        // volatile is applied through TI's vendor tag 0x4080.
-        for (path, name) in [
-            ("g_block", "volatile block_t"),
-            ("g_plain", "block_t"),
-            ("g_plain.ptr", "const u16 *"),
-            ("g_plain.grid", "f32[2][3]"),
-            ("g_plain.cal", "cal_t[3]"),
-            ("g_table", "const u16[4]"),
-        ] {
-            assert_eq!(image.type_name(lookup(image, path).ty), name, "{path}");
-        }
-        let mode = image.ty(lookup(image, "g_block.mode").ty);
-        let TypeKind::Enum {
-            signed: true,
-            enumerators,
-        } = &mode.kind
-        else {
-            panic!("mode is {mode:?}");
-        };
-        let values: Vec<_> = enumerators
-            .iter()
-            .map(|e| (e.name.as_str(), e.value))
-            .collect();
-        assert_eq!(
-            values,
-            [("FIXTURE_OFF", 0), ("FIXTURE_ON", 1), ("FIXTURE_FAULT", 7)]
-        );
-        let gain = image.ty(lookup(image, "g_shared.gain").ty);
-        assert_eq!(gain.kind, TypeKind::Base(Encoding::Float));
-    });
+    let image = &fixture();
+    // volatile is applied through TI's vendor tag 0x4080.
+    for (path, name) in [
+        ("g_block", "volatile block_t"),
+        ("g_plain", "block_t"),
+        ("g_plain.ptr", "const u16 *"),
+        ("g_plain.grid", "f32[2][3]"),
+        ("g_plain.cal", "cal_t[3]"),
+        ("g_table", "const u16[4]"),
+    ] {
+        assert_eq!(image.type_name(lookup(image, path).ty), name, "{path}");
+    }
+    let mode = image.ty(lookup(image, "g_block.mode").ty);
+    let TypeKind::Enum {
+        signed: true,
+        enumerators,
+    } = &mode.kind
+    else {
+        panic!("mode is {mode:?}");
+    };
+    let values: Vec<_> = enumerators
+        .iter()
+        .map(|e| (e.name.as_str(), e.value))
+        .collect();
+    assert_eq!(
+        values,
+        [("FIXTURE_OFF", 0), ("FIXTURE_ON", 1), ("FIXTURE_FAULT", 7)]
+    );
+    let gain = image.ty(lookup(image, "g_shared.gain").ty);
+    assert_eq!(gain.kind, TypeKind::Base(Encoding::Float));
 }
 
 #[test]
 fn lookup_errors_explain() {
-    each_fixture(|image| {
-        for (path, want) in [
-            ("g_block.nope", "no field"),
-            ("g_block.cal[3]", "out of range"),
-            ("g_block.count.x", "non-struct"),
-            ("g_block.count[0]", "non-array"),
-            ("missing", "no variable"),
-            ("other.c::s_counter", "no variable"),
-            ("g_block..count", "invalid path"),
-        ] {
-            let err = image.lookup(path).expect_err(path).to_string();
-            assert!(err.contains(want), "{path}: {err}");
-        }
-    });
+    let image = &fixture();
+    for (path, want) in [
+        ("g_block.nope", "no field"),
+        ("g_block.cal[3]", "out of range"),
+        ("g_block.count.x", "non-struct"),
+        ("g_block.count[0]", "non-array"),
+        ("missing", "no variable"),
+        ("other.c::s_counter", "no variable"),
+        ("g_block..count", "invalid path"),
+    ] {
+        let err = image.lookup(path).expect_err(path).to_string();
+        assert!(err.contains(want), "{path}: {err}");
+    }
 }
 
 #[test]
 fn values_round_trip() {
-    each_fixture(|image| {
-        // C28x stores the low 16-bit word first.
-        let gain = scalar(image, "g_block.cal[0].gain");
-        assert_eq!((gain.units, gain.repr), (2, Repr::Float32));
-        let write = gain.encode(Value::Float(1.5)).unwrap();
-        assert_eq!(write.units, [0x0000, 0x3FC0]);
-        assert!(!write.is_partial());
-        assert_eq!(gain.decode(&write.units).unwrap(), Value::Float(1.5));
+    let image = &fixture();
+    // C28x stores the low 16-bit word first.
+    let gain = scalar(image, "g_block.cal[0].gain");
+    assert_eq!((gain.units, gain.repr), (2, Repr::Float32));
+    let write = gain.encode(Value::Float(1.5)).unwrap();
+    assert_eq!(write.units, [0x0000, 0x3FC0]);
+    assert!(!write.is_partial());
+    assert_eq!(gain.decode(&write.units).unwrap(), Value::Float(1.5));
 
-        let delta = scalar(image, "g_block.delta");
-        assert_eq!(delta.decode(&[0xFFFE]).unwrap(), Value::Int(-2));
-        assert_eq!(delta.encode(Value::Int(-2)).unwrap().units, [0xFFFE]);
+    let delta = scalar(image, "g_block.delta");
+    assert_eq!(delta.decode(&[0xFFFE]).unwrap(), Value::Int(-2));
+    assert_eq!(delta.encode(Value::Int(-2)).unwrap().units, [0xFFFE]);
 
-        let stamp = scalar(image, "g_block.stamp");
-        let write = stamp.encode(Value::Uint(0x1122_3344_5566_7788)).unwrap();
-        assert_eq!(write.units, [0x7788, 0x5566, 0x3344, 0x1122]);
+    let stamp = scalar(image, "g_block.stamp");
+    let write = stamp.encode(Value::Uint(0x1122_3344_5566_7788)).unwrap();
+    assert_eq!(write.units, [0x7788, 0x5566, 0x3344, 0x1122]);
 
-        // Bitfields only own their bits: neighbours survive the merge.
-        let mid = scalar(image, "g_block.bits.mid");
-        assert_eq!((mid.units, mid.repr), (1, Repr::Unsigned(5)));
-        let write = mid.encode(Value::Int(31)).unwrap();
-        assert!(write.is_partial());
-        let merged = write.apply(&[0x8007]).unwrap();
-        assert_eq!(merged, [0x80FF]);
-        assert_eq!(mid.decode(&merged).unwrap(), Value::Uint(31));
+    // Bitfields only own their bits: neighbours survive the merge.
+    let mid = scalar(image, "g_block.bits.mid");
+    assert_eq!((mid.units, mid.repr), (1, Repr::Unsigned(5)));
+    let write = mid.encode(Value::Int(31)).unwrap();
+    assert!(write.is_partial());
+    let merged = write.apply(&[0x8007]).unwrap();
+    assert_eq!(merged, [0x80FF]);
+    assert_eq!(mid.decode(&merged).unwrap(), Value::Uint(31));
 
-        let mode = scalar(image, "g_block.mode");
-        assert_eq!(mode.decode(&[7]).unwrap(), Value::Int(7));
-        let count = scalar(image, "g_block.count");
-        assert_eq!(count.encode(Value::Bool(true)).unwrap().units, [1]);
-    });
+    let mode = scalar(image, "g_block.mode");
+    assert_eq!(mode.decode(&[7]).unwrap(), Value::Int(7));
+    let count = scalar(image, "g_block.count");
+    assert_eq!(count.encode(Value::Bool(true)).unwrap().units, [1]);
 }
 
 #[test]
 fn encode_rejects_values_that_do_not_fit() {
-    each_fixture(|image| {
-        let count = scalar(image, "g_block.count"); // u16
-        let delta = scalar(image, "g_block.delta"); // i16
-        let mid = scalar(image, "g_block.bits.mid"); // 5-bit unsigned
-        let gain = scalar(image, "g_block.cal[0].gain"); // f32
-        for (scalar, value) in [
-            (&count, Value::Uint(65_535)),
-            (&count, Value::Float(3.0)),
-            (&delta, Value::Int(-32_768)),
-            (&delta, Value::Int(32_767)),
-            (&mid, Value::Uint(31)),
-            (&gain, Value::Int(3)),
-        ] {
-            scalar
-                .encode(value)
-                .unwrap_or_else(|err| panic!("{} = {value}: {err}", scalar.path));
-        }
-        for (scalar, value, want) in [
-            (&count, Value::Uint(65_536), "out of range"),
-            (&count, Value::Int(-1), "out of range"),
-            (&count, Value::Float(1.5), "not an integer"),
-            (&delta, Value::Int(-32_769), "out of range"),
-            (&delta, Value::Uint(32_768), "out of range"),
-            (&mid, Value::Uint(32), "out of range"),
-            (&gain, Value::Float(1e39), "out of range"),
-            (&gain, Value::Bool(true), "cannot store"),
-        ] {
-            let err = scalar.encode(value).expect_err(&scalar.path).to_string();
-            assert!(err.contains(want), "{} = {value}: {err}", scalar.path);
-        }
-        let err = image
-            .scalar(&lookup(image, "g_block"))
-            .expect_err("struct scalar")
-            .to_string();
-        assert!(err.contains("not a scalar"), "{err}");
-    });
+    let image = &fixture();
+    let count = scalar(image, "g_block.count"); // u16
+    let delta = scalar(image, "g_block.delta"); // i16
+    let mid = scalar(image, "g_block.bits.mid"); // 5-bit unsigned
+    let gain = scalar(image, "g_block.cal[0].gain"); // f32
+    for (scalar, value) in [
+        (&count, Value::Uint(65_535)),
+        (&count, Value::Float(3.0)),
+        (&delta, Value::Int(-32_768)),
+        (&delta, Value::Int(32_767)),
+        (&mid, Value::Uint(31)),
+        (&gain, Value::Int(3)),
+    ] {
+        scalar
+            .encode(value)
+            .unwrap_or_else(|err| panic!("{} = {value}: {err}", scalar.path));
+    }
+    for (scalar, value, want) in [
+        (&count, Value::Uint(65_536), "out of range"),
+        (&count, Value::Int(-1), "out of range"),
+        (&count, Value::Float(1.5), "not an integer"),
+        (&delta, Value::Int(-32_769), "out of range"),
+        (&delta, Value::Uint(32_768), "out of range"),
+        (&mid, Value::Uint(32), "out of range"),
+        (&gain, Value::Float(1e39), "out of range"),
+        (&gain, Value::Bool(true), "cannot store"),
+    ] {
+        let err = scalar.encode(value).expect_err(&scalar.path).to_string();
+        assert!(err.contains(want), "{} = {value}: {err}", scalar.path);
+    }
+    let err = image
+        .scalar(&lookup(image, "g_block"))
+        .expect_err("struct scalar")
+        .to_string();
+    assert!(err.contains("not a scalar"), "{err}");
 }
 
 #[test]
 fn leaves_cover_every_scalar() {
-    each_fixture(|image| {
-        // Both union views and every bitfield.
-        assert_eq!(image.leaves("g_block").unwrap().len(), 24);
-        assert_eq!(image.leaves("g_sbits").unwrap().len(), 2);
-        assert_eq!(image.leaves("g_block.grid[1]").unwrap().len(), 3);
-    });
+    let image = &fixture();
+    // Both union views and every bitfield.
+    assert_eq!(image.leaves("g_block").unwrap().len(), 24);
+    assert_eq!(image.leaves("g_sbits").unwrap().len(), 2);
+    assert_eq!(image.leaves("g_block.grid[1]").unwrap().len(), 3);
 }
