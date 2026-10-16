@@ -10,7 +10,6 @@
 //! Sizes and offsets are in target addressable units, as DWARF reports them:
 //! 16-bit words on C28x, bytes elsewhere.
 
-mod dump;
 mod dwarf;
 mod error;
 mod names;

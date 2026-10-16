@@ -121,6 +121,10 @@ impl Target {
         };
         let core = debugger.open_core(&name).await?;
         timed("connect", core.connect()).await?;
+        // By default a load or restart also runs to `main` and only returns
+        // once it halts there, which never happens if `main` is the entry
+        // point and its loop does not pass its first instruction again.
+        core.set_setting("AutoRunToLabelOnRestart", false).await?;
         if args.load {
             timed("load program", core.load_program(&args.program)).await?;
         } else {

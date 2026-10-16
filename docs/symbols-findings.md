@@ -2,40 +2,47 @@
 
 Can a firmware's `.out` alone give an agent every variable by its C name?
 Yes, with one compiler flag. Measured October 2026 with TI C2000 code
-generation tools 22.6 LTS (EABI) and DSLite 21.0, on an F280049C LaunchPad.
+generation tools 22.6 LTS (EABI) and DSLite 21.0, on an F280049C LaunchPad,
+with `examples/symcheck.rs`.
 
 ## Results
 
 | Image | Variables | Scalar leaves | Layout vs DSLite | Integer values vs DSLite |
 | --- | --- | --- | --- | --- |
-| `testdata/fixture-dwarf3.out`, RAM-loaded, with test patterns written | 6 | 56 | 50/50 | 28/28 |
-| Production C28x + CLA firmware (~30 k words of code) | 278 typed | 14,279 | 13,989/13,989 | 3,729/3,729 |
+| `testdata/fixture-dwarf3.out` and `-dwarf4.out`, RAM-loaded, with test patterns written | 12 | 63 | 55/55 | 35/35 |
+| Production C28x + CLA firmware (~30 k words of code), DWARF 3 and DWARF 4 builds | 289 | 14,546 | 14,256/14,256 | 3,992/3,992 |
 
 How these were checked:
 - **Scope:** layout and values were compared against DSLite's evaluator
-  (`&(path)`, `sizeof(path)`, `path`) for globals and file statics; see
-  `cmd/symcheck`.
+  (`&(path)`, `sizeof(path)`, `path`) for globals and file statics.
+  Function-scope variables (3 in the fixture, 91 in production) were
+  checked only against the Go prototype's layout, which matched.
+- **Counts:** scalar leaves are those of globals and file statics. The
+  layout column leaves out bitfields, whose address DSLite cannot take.
 - **Bitfields:** compared by value after writing patterns.
 - **Floats:** checked by inspection instead (see the DSLite limitations
   below).
 - **Speed:** resolution needs no target or DSLite; parsing the production
-  image takes milliseconds.
+  image takes about 50 ms (DWARF 3) or 130 ms (DWARF 4).
+- **Go prototype:** before it was removed, the Rust reader's full layout
+  listing matched the Go prototype's on every variable Go could type (278
+  in production) and added the 11 Go skipped.
 
 ## Build requirements
 
 - **`--symdebug:dwarf`**, DWARF 3 or 4.
-  - With DWARF 4, cl2000 moves types into `.debug_types` type units. The Go
-    prototype could not follow type-unit references (Go's `debug/dwarf`
-    exposes no way to), so it required DWARF 3. The Rust port reads type
-    units through `gimli`: both fixtures give an identical layout.
+  - With DWARF 4, cl2000 moves types into `.debug_types` type units, which
+    are read through `gimli`. The DWARF 3 and DWARF 4 builds of the fixture
+    and of the production image give identical layouts.
   - TI's precompiled runtime library uses type units even in a DWARF 3
-    image. The Go prototype skipped those 11 runtime-internal variables;
-    the Rust port should resolve them (to confirm on the production image).
+    image; its 11 variables (such as `errno` and `_ctypes_`) resolve.
+    Go's `debug/dwarf` cannot follow type units, which is why the Go
+    prototype required DWARF 3 and skipped these.
 - **Code generation.** At `-Ooff`, enabling DWARF changed generated code
   by 2 words in one file; data layout was identical. Use it for a dedicated
   build variant, not as proof that release code is unchanged.
-- **Image size.** The `.out` grows from about 260 KB to about 870 KB.
-  Debug info is not loaded to the target.
+- **Image size.** The `.out` grows from about 260 KB to about 870 KB with
+  DWARF 3, or 500 KB with DWARF 4. Debug info is not loaded to the target.
 
 ## TI DWARF specifics handled by `symbols`
 
@@ -45,9 +52,8 @@ How these were checked:
 - **Word order:** multi-word values store the low word at the lower
   address. Float decoding was confirmed: the other order yields denormals.
 - **Vendor tag `0x4080`:** wraps types under `volatile`, for example in
-  CLA message RAM. Go's `debug/dwarf` turned it into an opaque
-  `UnsupportedType` that lost the inner type. `symbols` builds its own type
-  model from raw entries and treats vendor tags as transparent.
+  CLA message RAM. `symbols` treats vendor tags as transparent. (Go's
+  `debug/dwarf` turned it into an opaque type that lost the inner type.)
 - **Pointer size:** pointer types carry no `DW_AT_byte_size`; it is taken
   from the ELF address size (2 units on C28x).
 - **Bitfields:** use `DW_AT_bit_offset`, counted from the most significant
@@ -90,7 +96,11 @@ Agents use the real C names: no alias layer is needed.
 - **Function statics:** `function::name`. If static functions in different
   files share a name, prefixed with the file: `control.c::init::calls`.
   In C, (file, function, name) is unique, short of two same-named statics
-  in different blocks of one function.
+  in different blocks of one function. Those are currently rejected as
+  ambiguous. cl2000 records a unique symbol for each
+  (`DW_AT_TI_symbol_name`, e.g. `s_hits$2`), which the map file also
+  shows. The production image has three such pairs, all CLA locals
+  declared in different blocks of one function.
 - **Lookups** accept any form that matches exactly one variable.
   Unqualified names prefer a global, then a unique static. Ambiguous names
   are rejected with the qualified candidates listed.

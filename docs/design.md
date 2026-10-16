@@ -69,14 +69,17 @@ TI's Python and JavaScript scripting packages are thin clients of it.
 
 ## Measurements
 
-F280049C LaunchPad (on-board XDS110, 2-pin cJTAG), production-sized firmware,
-Windows. Measured with a raw websocket client.
+F280049C LaunchPad (on-board XDS110, 2-pin cJTAG), Windows. Measured with a
+raw websocket client and production-sized firmware, then rechecked with the
+Rust client (`examples/bench.rs`) on the RAM-loaded fixture. The Rust and Go
+clients measured the same on the same image; the 1024-word read took 64 ms
+there, against 41 ms with the production image.
 
 | Operation | Halted | Running |
 | --- | --- | --- |
-| Single read, sequential | 1.5 ms | 8–9 ms |
-| Single read, 50 pipelined | 1.3 ms/op | 1.2–1.5 ms/op |
-| Single write, 50 pipelined | – | 1.3–1.6 ms/op |
+| Single read, sequential | 1.4–1.6 ms | 8–9 ms |
+| Single read, 50 pipelined | 1.0–1.3 ms/op | 1.1–1.5 ms/op |
+| Single write, 50 pipelined | – | 1.2–1.6 ms/op |
 | Block read, 1024 × 16-bit (5.5 → 14 MHz TCLK) | 52 → 34 ms | 60 → 41 ms |
 | 3.6 k-word RAM snapshot | – | 120 ms |
 | Spawn + configure + connect | ~2.5 s | |
@@ -87,8 +90,12 @@ Windows. Measured with a raw websocket client.
 - **Pipelining:** running-target accesses have ~8 ms latency but ~1.3 ms
   throughput. The client pipelines concurrent requests and coalesces nearby
   reads into blocks.
-- **Running access** does not halt the CPU (`UseLegacyStopMode=0`). Values
-  wider than one access can tear while the firmware updates them.
+- **Running access** does not halt the CPU (`UseLegacyStopMode=0`).
+- **Tearing:** 32-bit values tear while the firmware updates them, even when
+  read with `bitSize` 32. With the fixture flipping a `uint32_t` between
+  0x0000FFFF and 0x00010000 in a tight loop, 155 of 200 32-bit reads were
+  torn, against 90 of 200 for two separate 16-bit reads. Each word is
+  fetched separately, many CPU cycles apart.
 
 ## Shape of the tool
 
@@ -105,8 +112,10 @@ Windows. Measured with a raw websocket client.
   CCS 20+ install. Startup checks `scripting.versionInfo`.
 - **Start sequence (`up`):**
   1. Spawn DSLite, configure from the `.ccxml`, connect, parse the `.out`.
-  2. Flash if the image differs from the target, or if forced. The core is
-     then halted at the entry point.
+  2. Flash if the image differs from the target, or if forced. By default
+     DSLite's `loadProgram` and `restart` then run to `main`
+     (`AutoRunToLabelOnRestart`, label `AutoRunToLabelName`) and reply only
+     once the core halts there, so C startup has already run.
   3. Write the configured defaults.
   4. Run.
 - **Signals:** names resolve to address and type from the executable's DWARF,
@@ -146,8 +155,9 @@ Windows. Measured with a raw websocket client.
 
 ## Roadmap
 
-1. **Rust port** of `dslite` and `symbols`, checked against the Go reference
-   in `go/` on the fixtures and a production image. Then `go/` is deleted.
+1. **Rust port** of `dslite` and `symbols` (done): it matched the Go
+   prototype's layout on the fixtures and a production image, and DSLite on
+   hardware, before the prototype was removed.
 2. **Session, daemon and CLI:** `up`, `down`, `status`, `get`, `set`, `flash`,
    `reset` and `wait`, with `--json`.
 3. **Simulation** from `tiny-hil.toml`.

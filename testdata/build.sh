@@ -1,7 +1,7 @@
 #!/bin/sh
 # Rebuilds the fixtures with TI's C2000 compiler (cl2000 on PATH).
-# fixture-dwarf3.out: DWARF 3, types inline (supported).
-# fixture-dwarf4.out: DWARF 4 with .debug_types type units (rejected with a hint).
+# fixture-dwarf3.out: DWARF 3, types inline.
+# fixture-dwarf4.out: DWARF 4, types in .debug_types type units.
 set -eu
 cd "$(dirname "$0")"
 flags="-v28 -ml -mt --float_support=fpu32 --abi=eabi -Ooff --symdebug:dwarf"

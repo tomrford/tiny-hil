@@ -26,12 +26,97 @@ fn scalar(image: &Image, path: &str) -> Scalar {
         .unwrap_or_else(|err| panic!("{path}: {err}"))
 }
 
-/// The layout listing was produced by the Go prototype from the DWARF 3
-/// fixture. The DWARF 4 fixture must resolve to the same layout.
+/// Offsets from the start of the variable, in 16-bit units; bit ranges from
+/// the least significant bit.
 #[test]
-fn layout_matches_reference() {
-    let expected = std::fs::read_to_string("testdata/fixture.layout").unwrap();
-    each_fixture(|image| assert_eq!(image.dump(), expected));
+fn layout_follows_c28x_rules() {
+    each_fixture(|image| {
+        let block = lookup(image, "g_block");
+        assert_eq!(image.ty(block.ty).size, 42);
+        for (path, offset, size, bits) in [
+            ("g_block.count", 0, 1, None),
+            ("g_block.total", 2, 2, None),
+            ("g_block.delta", 4, 1, None),
+            ("g_block.stamp", 6, 4, None),
+            ("g_block.cal[2].offset", 20, 2, None),
+            ("g_block.grid[1][2]", 32, 2, None),
+            ("g_block.bits.low", 34, 1, Some((0, 3))),
+            ("g_block.bits.mid", 34, 1, Some((3, 5))),
+            ("g_block.bits.high", 34, 1, Some((8, 8))),
+            ("g_block.bits.word", 35, 1, None),
+            ("g_block.word.raw", 36, 2, None),
+            ("g_block.word.value", 36, 2, None),
+            ("g_block.mode", 38, 1, None),
+            ("g_block.ptr", 40, 2, None),
+        ] {
+            let location = lookup(image, path);
+            assert_eq!(location.address - block.address, offset, "{path}");
+            assert_eq!(image.ty(location.ty).size, size, "{path}");
+            let got = location.bits.map(|bits| (bits.offset, bits.size));
+            assert_eq!(got, bits, "{path}");
+        }
+    });
+}
+
+#[test]
+fn recursive_and_flexible_types() {
+    each_fixture(|image| {
+        // A struct that points to its own type.
+        let nodes = lookup(image, "g_nodes");
+        assert_eq!(image.type_name(nodes.ty), "node_t[2]");
+        let next = lookup(image, "g_nodes[1].next");
+        assert_eq!(next.address - nodes.address, 4);
+        assert_eq!(image.type_name(next.ty), "node *");
+        assert_eq!(image.leaves("g_nodes").unwrap().len(), 4);
+
+        // A flexible array member has no leaves and indexes without a bound.
+        let log = lookup(image, "g_log");
+        assert_eq!(image.type_name(lookup(image, "g_log.data").ty), "u16[]");
+        assert_eq!(image.leaves("g_log").unwrap().len(), 1);
+        assert_eq!(lookup(image, "g_log.data[3]").address - log.address, 4);
+    });
+}
+
+#[test]
+fn signed_bitfields_and_wide_values() {
+    each_fixture(|image| {
+        let delta = scalar(image, "g_sbits.delta");
+        assert_eq!((delta.units, delta.repr), (1, Repr::Signed(5)));
+        assert_eq!(delta.decode(&[0xFFFF]).unwrap(), Value::Int(-1));
+        let write = delta.encode(Value::Int(-16)).unwrap();
+        assert_eq!(write.apply(&[0xFFE0]).unwrap(), [0xFFF0]);
+        let rest = lookup(image, "g_sbits.rest");
+        assert_eq!(
+            rest.bits.map(|bits| (bits.offset, bits.size)),
+            Some((5, 11))
+        );
+
+        let toggle = scalar(image, "g_toggle");
+        assert_eq!((toggle.units, toggle.repr), (2, Repr::Unsigned(32)));
+        assert_eq!(
+            toggle.decode(&[0xFFFF, 0x0000]).unwrap(),
+            Value::Uint(0xFFFF)
+        );
+    });
+}
+
+/// Statics of one name in two blocks of one function are both listed, but
+/// cannot be told apart by name yet (see TODO.md).
+#[test]
+fn block_statics_are_ambiguous() {
+    each_fixture(|image| {
+        let hits: Vec<_> = image
+            .variables
+            .iter()
+            .filter(|variable| variable.name == "s_hits")
+            .collect();
+        assert_eq!(hits.len(), 2);
+        assert_ne!(hits[0].address, hits[1].address);
+        for name in ["s_hits", "fixture_blocks::s_hits"] {
+            let err = image.lookup(name).expect_err(name).to_string();
+            assert!(err.contains("ambiguous"), "{name}: {err}");
+        }
+    });
 }
 
 #[test]
@@ -206,6 +291,7 @@ fn leaves_cover_every_scalar() {
     each_fixture(|image| {
         // Both union views and every bitfield.
         assert_eq!(image.leaves("g_block").unwrap().len(), 24);
+        assert_eq!(image.leaves("g_sbits").unwrap().len(), 2);
         assert_eq!(image.leaves("g_block.grid[1]").unwrap().len(), 3);
     });
 }
