@@ -1,3 +1,3 @@
 fn main() {
-    println!("tiny-hil {}", env!("CARGO_PKG_VERSION"));
+    std::process::exit(tiny_hil::cli::main());
 }

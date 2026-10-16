@@ -5,19 +5,33 @@ runs on a real development board, and the on-board debug probe is the I/O
 channel. A CLI boots the target, then reads and writes the firmware's own C
 variables over JTAG while it runs.
 
-Status: early. The `dslite` client and the `symbols` reader work and are
-checked on hardware; the session, daemon and CLI are next. The design is in
+Status: alpha. The `dslite` client and the `symbols` reader are checked on
+hardware; the CLI and daemon are new and not yet. The design is in
 [docs/design.md](docs/design.md), symbol resolution results in
 [docs/symbols-findings.md](docs/symbols-findings.md), and open points in
 [TODO.md](TODO.md).
 
 ## Requirements
 
-- A Code Composer Studio 20 or later install, which provides `DSLite`. The
-  CCS version used to build your firmware does not matter. Only the `.out`
-  and a `.ccxml` target configuration are needed.
+- A Code Composer Studio 20 or later install, which provides `DSLite`,
+  found on `PATH` or in the default install location. The CCS version used
+  to build your firmware does not matter. Only the `.out` and a `.ccxml`
+  target configuration are needed.
 - Firmware built with `--symdebug:dwarf --symdebug:dwarf_version=4`.
 - The debug probe's USB drivers, installed by CCS.
+
+## Usage
+
+```sh
+tiny-hil start                       # flash, reset, run to main, defaults, run
+tiny-hil get g_count g_block.cal     # {"g_count": 7, "g_block.cal[0].gain": 1.5, ...}
+tiny-hil set '{"g_mode": "RUN", "g_gain": 1.5}'
+tiny-hil restart                     # reboot the same image and rewrite defaults
+tiny-hil stop
+```
+
+Every command prints JSON. `tiny-hil.toml` holds the program, the `.ccxml`
+and the defaults; see the CLI section of [docs/design.md](docs/design.md).
 
 ## Development
 

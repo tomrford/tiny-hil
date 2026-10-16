@@ -34,16 +34,16 @@ Rough working list for early development.
 
 - [x] Defaults vs C startup: DSLite's `loadProgram` and `restart` run to
       `main` by default and reply once halted there, after C startup, so
-      `up` writes defaults then (with a timeout). Confirmed on the fixture,
+      `start` writes defaults then (with a timeout). Confirmed on the fixture,
       whose startup code sets a marker before `main`.
 - [ ] Expose the run-to label (`AutoRunToLabelName`) in `tiny-hil.toml`
       for firmware that initialises variables in `main` before its loop?
-      `AutoRunToLabelOnReset` is off by default: `up` should restart, not
-      reset, or turn it on.
-- [ ] Flash fingerprint: how to tell cheaply that the target already holds
-      the image.
-- [ ] Lockfile location on each OS.
-- [ ] `wait` semantics: condition syntax, poll rate, timeout output.
+- [x] Flashing: `start` always flashes; no fingerprint.
+- [x] Lock file location: `~/.cache/tiny-hil`, or `%TEMP%\tiny-hil` on
+      Windows; never a shared `/tmp`.
+- [ ] Check the session against real firmware on hardware: start, restart,
+      defaults, get and set, the idle exit, and Windows detaching.
+- [ ] `wait` (with simulation) semantics: condition syntax, poll rate, timeout output.
       Rhai is the shortlisted expression language
       ([docs/simulation-options.md](docs/simulation-options.md)).
 - [ ] Simulation model in `tiny-hil.toml`: blocks vs expressions, tick

@@ -32,11 +32,13 @@ real; only the inputs the user chooses to override change.
   when; firmware that writes the same variables is a test setup error, not
   something tiny-hil guards against.
 - **Scripts are shell scripts.** Tests are bash or PowerShell against a CLI
-  with `--json` output, plus a blocking `wait` for conditions.
-- **One image per daemon.** The `.out` and `.ccxml` given to `up` are fixed
-  until `down`, so every name means the same variable for the daemon's
-  lifetime and resolved locations never go stale. `flash` reprograms that
-  same image; a rebuilt image or another target means `down`, then `up`.
+  that prints JSON for every command. A blocking `wait` for conditions comes
+  with simulation.
+- **One image per daemon.** The `.out` and `.ccxml` given to `start` are
+  fixed until `stop`, so every name means the same variable for the daemon's
+  lifetime and resolved locations never go stale. `restart` reboots that
+  same image; a rebuilt image or another target means `stop`, then `start`.
+  Nothing halts, resumes or reloads the target in between.
 - **Self-contained per project.** Everything is configured by an optional
   `tiny-hil.toml` in the project. There is no user-level config.
 
@@ -102,28 +104,37 @@ in [access-findings.md](access-findings.md). What shapes the design:
 
 ## Shape of the tool
 
-- **One Rust binary:** a CLI that also runs as the daemon. The CLI starts the
-  daemon on demand and talks to it over a Unix socket (macOS/Linux) or a
-  named pipe (Windows). Every command can print `--json`.
+- **One Rust binary:** a CLI that also runs as the daemon. `start` spawns
+  the daemon and waits for one line on its stdout: its status once the
+  target is up, or why it failed. Only then does the daemon listen on
+  localhost TCP, one JSON request and one JSON reply per connection. Like
+  DSLite's own port, it is open to every local user.
+- **One request at a time:** the daemon finishes each command before it
+  takes the next, so a `get` never lands in the middle of a `restart`, and a
+  `stop` waits for one. Every DSLite command has a time limit.
 - **Hosts:** macOS, x64 Linux and x64 Windows, wherever CCS 20+ runs.
-- **One daemon per machine:** it owns the probe and the DSLite child process.
-  A global lockfile holds its PID; a stale lock is cleaned up.
-- **Idle timeout:** the daemon exits after 10 minutes without a request
-  (configurable). The target is left running.
-- **DSLite is not bundled or redistributed.** It is found from
-  `tiny-hil.toml`, then an environment variable, then the newest default
-  CCS 20+ install. Startup checks `scripting.versionInfo`.
-- **Start sequence (`up`):**
-  1. Spawn DSLite, configure from the `.ccxml`, connect, parse the `.out`.
-  2. Flash if the image differs from the target, or if forced; otherwise
-     restart. Either way DSLite then runs to `main`
-     (`AutoRunToLabelOnRestart`, on by default, label `AutoRunToLabelName`)
-     and replies only once the core halts there. C startup has run, so
-     `.bss` zeroing and `.data` initialisation cannot overwrite what is
-     written next. This step has a timeout: firmware that never reaches
-     `main` (a reset loop, a failed boot check) would never reply.
-  3. Write the configured defaults.
-  4. Run.
+- **One daemon per user:** it owns the probe and the DSLite child process.
+  It holds a lock file in `~/.cache/tiny-hil` (`%TEMP%\tiny-hil` on Windows,
+  or `TINY_HIL_RUNTIME_DIR`), and writes its port and log beside it. The OS
+  releases the lock when the daemon exits, so there is no stale lock.
+- **Exits:** on `stop`, after a failed `restart`, when DSLite runs past a
+  time limit (it is then still busy, and runs commands in order) or goes
+  away, and after 10 minutes without a request (configurable). It sets the
+  target running on the way out if it is halted.
+- **DSLite is not bundled or redistributed.** It is found on `PATH`, then in
+  the newest default CCS 20+ install. Startup checks `scripting.versionInfo`.
+- **Start sequence (`start`):**
+  1. Parse the `.out` and check the defaults against it, spawn DSLite,
+     configure from the `.ccxml`, connect.
+  2. Flash the image, every time.
+  3. The restart loop, which `restart` repeats on its own: reset, then
+     restart, so DSLite runs to `main` (`AutoRunToLabelOnRestart`, on by
+     default, label `AutoRunToLabelName`) and replies only once the core
+     halts there. C startup has run, so `.bss` zeroing and `.data`
+     initialisation cannot overwrite what is written next. This step has a
+     timeout (`boot_timeout`): firmware that never reaches `main` (a reset
+     loop, a failed boot check) would never reply. Then write the
+     configured defaults, and run.
 - **Signals:** names resolve to address and type from the executable's DWARF,
   using the real C names. Reads and writes are by address, coalesced,
   pipelined and decoded locally. Values are range-checked against their C
@@ -196,6 +207,48 @@ and keeps its own queue instead of handing requests straight to DSLite.
   test drives into one or two structs turns a tick of scattered reads and
   writes into one block read and one block write.
 
+## CLI
+
+```
+tiny-hil [--config FILE] <command>
+  start [--program FILE] [--ccxml FILE]   flash, then restart; fails if started
+  stop                                    stop the daemon; the target runs on
+  restart                                 reset, run to main, defaults, run
+  status                                  config, DSLite and daemon state
+  get PATH... | get '["a", "b"]'          values by C path, in request order
+  set '{"path": value, ...}'              write values, all or none
+```
+
+- **JSON in and out.** Every command prints one JSON document on stdout,
+  errors included (`{"error": {"kind", "message", "errors"}}`). `get` returns
+  an object of path to value in the order asked, with structs and arrays
+  expanded into their scalar members; `set` takes the same shape. Enums read
+  and write by enumerator name, floats JSON cannot hold read as `"NaN"` or
+  `"inf"`, and a string can carry a number as `"0x8000"`.
+- **Exit codes:** 0 done, 1 a request that cannot be right (usage, config,
+  unknown path, value out of range, no daemon, already started), 2 the target
+  or daemon failed. Kind `lost` means DSLite stopped answering and the daemon
+  has exited; `start` again.
+- **Reserved:** `tiny-hil skill`, for an agent guide later.
+
+```toml
+# tiny-hil.toml, found in the working directory or a parent.
+# Paths are relative to this file.
+[target]
+program = "build/debug/app.out"
+ccxml = "targetConfigs/F280049C.ccxml"
+# core = "Texas Instruments XDS110 USB Debug Probe_0/C28xx_CPU1"
+# boot_timeout = "5s"
+
+[daemon]
+# idle_timeout = "10m"
+
+[defaults]
+# Written after every boot, before the target runs. The same shape as `set`.
+"g_mode" = "RUN"
+"g_block.cal[2].gain" = 1.5
+```
+
 ## Modules
 
 | Module | Role |
@@ -204,10 +257,12 @@ and keeps its own queue instead of handing requests straight to DSLite.
 | `symbols` | ELF and DWARF (via `object` and `gimli`) to variables, paths, layouts; value encode and decode with range checks. |
 | `plan` | Batches of reads and writes to DSLite requests: coalescing, gap read-through, block caps, merging writes. |
 | `scheduler` | The request queue: priorities, work in flight, ordering, read-modify-write. |
-| `config` | `tiny-hil.toml`: target, program, defaults, timeout, simulation. |
-| `session` | The start sequence and flashing. |
-| `daemon` | Lockfile, IPC server, idle timeout. |
-| `cli` | Commands and output formatting. |
+| `config` | `tiny-hil.toml`: target, program, defaults, timeouts. |
+| `signals` | Variables by path as JSON over the scheduler. |
+| `session` | The start sequence, flashing and restart. |
+| `daemon` | Lock, localhost TCP server, idle timeout; the CLI's client. |
+| `cli` | Commands and JSON output. |
+| `error` | Error kinds, exit codes and their JSON form. |
 | `sim` | The simulation model and its tick loop. |
 
 ## Preparing a firmware project
@@ -231,9 +286,9 @@ and keeps its own queue instead of handing requests straight to DSLite.
 2. **Access research** on hardware (done): cost, concurrency and consistency
    of probe access, on small RAM images and production firmware, in
    [access-findings.md](access-findings.md).
-3. **Session, daemon and CLI:** `up`, `down`, `status`, `get`, `set`, `flash`,
-   `reset` and `wait`, with `--json`.
-4. **Simulation** from `tiny-hil.toml`.
+3. **Session, daemon and CLI:** `start`, `stop`, `restart`, `status`, `get`
+   and `set` (this alpha).
+4. **Simulation** from `tiny-hil.toml`, with `wait`.
 5. **Docs and recipes** for agents, shaped by real use.
 
 Open points live in [TODO.md](../TODO.md).
