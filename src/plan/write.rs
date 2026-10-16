@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use super::Planner;
+use super::{Block, Planner};
 use crate::symbols::Write;
 
 /// One unit to write: `value` in the bits of `mask`.
@@ -31,6 +31,13 @@ impl Word {
 pub struct BlockWrite {
     pub address: u64,
     pub units: Vec<u64>,
+}
+
+impl BlockWrite {
+    /// The memory the request writes.
+    pub fn block(&self) -> Block {
+        Block::new(self.address, self.units.len())
+    }
 }
 
 impl Planner {
@@ -90,7 +97,7 @@ impl Planner {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Block, Cost, Spans};
+    use super::super::{Cost, Spans};
     use super::*;
 
     fn planner() -> Planner {

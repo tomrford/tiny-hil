@@ -88,8 +88,6 @@ pub struct Write {
     pub address: u64,
     pub units: Vec<u64>,
     pub mask: Vec<u64>,
-    partial: bool,
-    path: String,
 }
 
 impl Write {
@@ -101,31 +99,7 @@ impl Write {
             address,
             units: units.to_vec(),
             mask: mask.to_vec(),
-            partial: mask.iter().any(|&mask| mask != 0xFFFF),
-            path: "test".to_owned(),
         }
-    }
-
-    /// Whether neighbouring bits in the same units must be preserved.
-    pub fn is_partial(&self) -> bool {
-        self.partial
-    }
-
-    /// Merges the value into the units as last read.
-    pub fn apply(&self, current: &[u64]) -> Result<Vec<u64>, SymbolsError> {
-        if current.len() != self.units.len() {
-            return Err(SymbolsError::UnitCount {
-                path: self.path.clone(),
-                need: self.units.len(),
-                got: current.len(),
-            });
-        }
-        Ok(current
-            .iter()
-            .zip(&self.units)
-            .zip(&self.mask)
-            .map(|((current, units), mask)| current & !mask | units)
-            .collect())
     }
 }
 
@@ -263,8 +237,6 @@ impl Scalar {
             address: self.address,
             units: self.split(raw),
             mask: self.split(owned),
-            partial: self.bits.is_some(),
-            path: self.path.clone(),
         })
     }
 
@@ -422,13 +394,10 @@ mod tests {
         };
         let flag = scalar(Repr::Unsigned(1), 1, Some(bits));
         let write = flag.encode(&Value::Bool(true)).unwrap();
-        assert!(write.is_partial());
         assert_eq!(
             (write.units.as_slice(), write.mask.as_slice()),
             (&[0x10][..], &[0x10][..])
         );
-        assert_eq!(write.apply(&[0xFF0F]).unwrap(), [0xFF1F]);
-        assert!(write.apply(&[0, 0]).is_err());
         assert_eq!(flag.decode(&[0x0010]).unwrap(), Value::Uint(1));
     }
 

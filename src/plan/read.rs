@@ -66,9 +66,7 @@ mod tests {
         let blocks = planner.reads(reads);
         for read in reads.iter().filter(|read| read.units > 0) {
             assert!(
-                blocks
-                    .iter()
-                    .any(|b| b.address <= read.address && read.end() <= b.end()),
+                blocks.iter().any(|block| block.contains(read)),
                 "{read:?} not inside {blocks:?}"
             );
         }

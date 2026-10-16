@@ -36,6 +36,11 @@ impl Block {
     pub fn end(&self) -> u64 {
         self.address.saturating_add(self.units as u64)
     }
+
+    /// Whether `inner` lies inside the block.
+    pub fn contains(&self, inner: &Block) -> bool {
+        self.address <= inner.address && inner.end() <= self.end()
+    }
 }
 
 /// Probe time per request and per unit, pipelined. The defaults are the
@@ -81,8 +86,9 @@ fn scaled(unit: Duration, count: u64) -> Duration {
         .unwrap_or(Duration::MAX)
 }
 
-/// Memory that may be read without being asked for, sorted and merged. A
-/// gap between two reads is only read through inside one span.
+/// Address ranges, sorted and merged. The planner's spans are memory that
+/// may be read without being asked for: a gap between two reads is only
+/// read through inside one span.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Spans(Vec<Block>);
 
@@ -121,6 +127,22 @@ impl Spans {
         self.0
             .get(index)
             .is_some_and(|span| span.address <= start && end <= span.end())
+    }
+
+    /// Whether the two share an address.
+    pub fn overlaps(&self, other: &Spans) -> bool {
+        let (a, b) = (&self.0, &other.0);
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            if a[i].end() <= b[j].address {
+                i += 1;
+            } else if b[j].end() <= a[i].address {
+                j += 1;
+            } else {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -175,6 +197,20 @@ mod tests {
         assert!(!spans.covers(0x9170, 0x9177));
         assert!(!spans.covers(0x9176, 0x9800));
         assert!(!spans.covers(0x8000, 0x8001));
+    }
+
+    #[test]
+    fn spans_overlap() {
+        let spans = |ranges: &[(u64, usize)]| {
+            Spans::new(
+                ranges
+                    .iter()
+                    .map(|&(address, units)| Block::new(address, units)),
+            )
+        };
+        assert!(spans(&[(0, 2), (10, 2)]).overlaps(&spans(&[(11, 2)])));
+        assert!(!spans(&[(0, 2), (10, 2)]).overlaps(&spans(&[(2, 8), (12, 8)])));
+        assert!(!Spans::default().overlaps(&spans(&[(0, 1)])));
     }
 
     #[test]

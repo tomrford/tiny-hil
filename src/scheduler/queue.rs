@@ -12,7 +12,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use super::{Priority, ScheduleError};
-use crate::plan::{Block, Planner, Word};
+use crate::plan::{Block, BlockWrite, Planner, Spans, Word};
 use crate::symbols::Write;
 
 /// Requests are sent while less than the limit is in flight, or while
@@ -37,7 +37,7 @@ pub(super) enum Submission {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Request {
     Read(Block),
-    Write { address: u64, units: Vec<u64> },
+    Write(BlockWrite),
 }
 
 pub(super) enum Response {
@@ -62,8 +62,8 @@ struct Job {
     parts: Vec<Part>,
     /// How many blocks a read asked for; parts say which they belong to.
     blocks: usize,
-    /// The ranges the job touches, sorted and merged.
-    extent: Vec<(u64, u64)>,
+    /// The memory the job touches.
+    extent: Spans,
     reply: Reply,
 }
 
@@ -141,7 +141,7 @@ impl Job {
     }
 
     fn conflicts(&self, other: &Job) -> bool {
-        (self.is_write() || other.is_write()) && overlaps(&self.extent, &other.extent)
+        (self.is_write() || other.is_write()) && self.extent.overlaps(&other.extent)
     }
 
     fn finish(self) {
@@ -240,7 +240,11 @@ impl Queue {
         };
         let job = Job {
             priority,
-            extent: extent(&parts),
+            extent: Spans::new(
+                parts
+                    .iter()
+                    .map(|part| Block::new(part.address, part.units)),
+            ),
             parts,
             blocks: count,
             reply,
@@ -315,36 +319,20 @@ impl Queue {
     /// One read covering the leader's first unread part, planned with every
     /// unread part of the class.
     fn read_request(&mut self, class: &[u64], leader: u64) -> (Request, InFlight) {
-        let wanted: Vec<(u64, usize)> = self.parts(class, |state| *state == State::Unread);
+        let wanted = self.parts(class, |state| *state == State::Unread);
         let blocks: Vec<Block> = wanted
             .iter()
             .map(|&(job, part)| self.block(job, part))
             .collect();
-        let first = wanted
-            .iter()
-            .find(|(job, _)| *job == leader)
-            .map(|&(job, part)| self.block(job, part))
-            .expect("the leader has an unread part");
+        let first = self.first(&wanted, leader);
         let block = self
             .planner
             .reads(&blocks)
             .into_iter()
-            .find(|block| contains(block, &first))
+            .find(|block| block.contains(&first))
             .expect("every read lies in a planned block");
-        let mut parts = Vec::new();
-        for (job, part) in wanted {
-            let inner = self.block(job, part);
-            if contains(&block, &inner) {
-                self.jobs.get_mut(&job).expect("job").parts[part].state = State::Reading;
-                parts.push((job, part, (inner.address - block.address) as usize));
-            }
-        }
-        let flight = InFlight {
-            access: "read",
-            block,
-            cost: self.planner.cost.read(block.units),
-            parts,
-        };
+        let cost = self.planner.cost.read(block.units);
+        let flight = self.send("read", block, cost, wanted, State::Reading);
         (Request::Read(block), flight)
     }
 
@@ -362,37 +350,51 @@ impl Queue {
                 }
             })
             .collect();
-        let first = wanted
-            .iter()
-            .find(|(job, _)| *job == leader)
-            .map(|&(job, part)| self.jobs[&job].parts[part].address)
-            .expect("the leader has an unwritten part");
+        let first = self.first(&wanted, leader);
         let run = self
             .planner
             .writes(&units)
             .into_iter()
-            .find(|run| run.address <= first && first < run.address + run.units.len() as u64)
+            .find(|run| run.block().contains(&first))
             .expect("every unit lies in a planned run");
-        let block = Block::new(run.address, run.units.len());
+        let cost = self.planner.cost.write(run.units.len());
+        let flight = self.send("write", run.block(), cost, wanted, State::Writing);
+        (Request::Write(run), flight)
+    }
+
+    /// The leader's first part among `wanted`.
+    fn first(&self, wanted: &[(u64, usize)], leader: u64) -> Block {
+        wanted
+            .iter()
+            .find(|(job, _)| *job == leader)
+            .map(|&(job, part)| self.block(job, part))
+            .expect("the leader has a part to send")
+    }
+
+    /// Moves the parts of `wanted` that lie inside `block` to `state`, as
+    /// served by one request.
+    fn send(
+        &mut self,
+        access: &'static str,
+        block: Block,
+        cost: Duration,
+        wanted: Vec<(u64, usize)>,
+        state: State,
+    ) -> InFlight {
         let mut parts = Vec::new();
         for (job, part) in wanted {
             let inner = self.block(job, part);
-            if contains(&block, &inner) {
-                self.jobs.get_mut(&job).expect("job").parts[part].state = State::Writing;
+            if block.contains(&inner) {
+                self.jobs.get_mut(&job).expect("job").parts[part].state = state.clone();
                 parts.push((job, part, (inner.address - block.address) as usize));
             }
         }
-        let flight = InFlight {
-            access: "write",
+        InFlight {
+            access,
             block,
-            cost: self.planner.cost.write(block.units),
+            cost,
             parts,
-        };
-        let request = Request::Write {
-            address: run.address,
-            units: run.units,
-        };
-        (request, flight)
+        }
     }
 
     /// The parts of `jobs` in a state, in job order.
@@ -475,43 +477,6 @@ impl Queue {
     }
 }
 
-fn contains(outer: &Block, inner: &Block) -> bool {
-    outer.address <= inner.address && inner.end() <= outer.end()
-}
-
-/// The address ranges of parts, sorted and merged.
-fn extent(parts: &[Part]) -> Vec<(u64, u64)> {
-    let mut ranges: Vec<(u64, u64)> = parts
-        .iter()
-        .filter(|part| part.units > 0)
-        .map(|part| (part.address, Block::new(part.address, part.units).end()))
-        .collect();
-    ranges.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
-        }
-    }
-    merged
-}
-
-/// Whether two sorted, merged range lists share an address.
-fn overlaps(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i].1 <= b[j].0 {
-            i += 1;
-        } else if b[j].1 <= a[i].0 {
-            j += 1;
-        } else {
-            return true;
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::DEFAULT_LIMIT;
@@ -561,7 +526,7 @@ mod tests {
     fn answer(queue: &mut Queue, id: u64, request: &Request) {
         let response = match request {
             Request::Read(block) => Response::Read((block.address..block.end()).collect()),
-            Request::Write { .. } => Response::Written,
+            Request::Write(_) => Response::Written,
         };
         queue.complete(id, Ok(response));
     }
@@ -644,10 +609,10 @@ mod tests {
         let (write_id, first) = queue.next().unwrap();
         assert_eq!(
             first,
-            Request::Write {
+            Request::Write(BlockWrite {
                 address: 0x9000,
                 units: vec![7]
-            }
+            })
         );
         let (read_id, second) = queue.next().unwrap();
         assert_eq!(second, Request::Read(Block::new(0x9000, 1)));
@@ -669,10 +634,10 @@ mod tests {
         let (id, request) = queue.next().unwrap();
         assert_eq!(
             request,
-            Request::Write {
+            Request::Write(BlockWrite {
                 address: 0x9000,
                 units: vec![0xFFAF]
-            }
+            })
         );
         answer(&mut queue, id, &request);
         assert!(done.try_recv().unwrap().is_ok());
@@ -707,7 +672,7 @@ mod tests {
         drop(read(&mut queue, Priority::Interactive, &[(0x9000, 1)]));
         let _write = write(&mut queue, Priority::Interactive, 0x9800, &[1], 0xFFFF);
         let (_, request) = queue.next().unwrap();
-        assert!(matches!(request, Request::Write { .. }));
+        assert!(matches!(request, Request::Write(_)));
         assert!(queue.next().is_none());
     }
 
@@ -724,12 +689,5 @@ mod tests {
         });
         assert!(written.try_recv().unwrap().is_ok());
         assert!(queue.is_empty());
-    }
-
-    #[test]
-    fn ranges_overlap() {
-        assert!(overlaps(&[(0, 2), (10, 12)], &[(11, 13)]));
-        assert!(!overlaps(&[(0, 2), (10, 12)], &[(2, 10), (12, 20)]));
-        assert!(!overlaps(&[], &[(0, 1)]));
     }
 }

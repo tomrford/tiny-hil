@@ -20,8 +20,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
+use futures_util::{StreamExt, TryFutureExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::dslite::{Core, DsliteError};
@@ -144,23 +144,17 @@ async fn run(
     let mut open = true;
     loop {
         while let Some((id, request)) = queue.next() {
-            let response: InFlight = match request {
-                Request::Read(block) => {
-                    let read = memory.read(block);
-                    Box::pin(async move {
-                        let result = read.await.map(Response::Read);
-                        (id, result.map_err(|err| err.to_string()))
-                    })
-                }
-                Request::Write { address, units } => {
-                    let write = memory.write(address, units);
-                    Box::pin(async move {
-                        let result = write.await.map(|()| Response::Written);
-                        (id, result.map_err(|err| err.to_string()))
-                    })
-                }
+            let response: Pending<Response> = match request {
+                Request::Read(block) => Box::pin(memory.read(block).map_ok(Response::Read)),
+                Request::Write(run) => Box::pin(
+                    memory
+                        .write(run.address, run.units)
+                        .map_ok(|()| Response::Written),
+                ),
             };
-            in_flight.push(response);
+            in_flight.push(Box::pin(async move {
+                (id, response.await.map_err(|err| err.to_string()))
+            }));
         }
         if !open && queue.is_empty() {
             return;

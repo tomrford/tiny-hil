@@ -115,7 +115,7 @@ fn signed_bitfields_and_wide_values() {
     assert_eq!((delta.units, delta.repr), (1, Repr::Signed(5)));
     assert_eq!(delta.decode(&[0xFFFF]).unwrap(), Value::Int(-1));
     let write = delta.encode(&Value::Int(-16)).unwrap();
-    assert_eq!(write.apply(&[0xFFE0]).unwrap(), [0xFFF0]);
+    assert_eq!((write.units, write.mask), (vec![0x10], vec![0x1F]));
     let rest = lookup(image, "g_sbits.rest");
     assert_eq!(
         rest.bits.map(|bits| (bits.offset, bits.size)),
@@ -267,7 +267,7 @@ fn values_round_trip() {
     assert_eq!((gain.units, gain.repr), (2, Repr::Float32));
     let write = gain.encode(&Value::Float(1.5)).unwrap();
     assert_eq!(write.units, [0x0000, 0x3FC0]);
-    assert!(!write.is_partial());
+    assert_eq!(write.mask, [0xFFFF, 0xFFFF]);
     assert_eq!(gain.decode(&write.units).unwrap(), Value::Float(1.5));
 
     let delta = scalar(image, "g_block.delta");
@@ -282,10 +282,10 @@ fn values_round_trip() {
     let mid = scalar(image, "g_block.bits.mid");
     assert_eq!((mid.units, mid.repr), (1, Repr::Unsigned(5)));
     let write = mid.encode(&Value::Int(31)).unwrap();
-    assert!(write.is_partial());
-    let merged = write.apply(&[0x8007]).unwrap();
-    assert_eq!(merged, [0x80FF]);
-    assert_eq!(mid.decode(&merged).unwrap(), Value::Uint(31));
+    assert_eq!((write.units[0], write.mask[0]), (0xF8, 0xF8));
+    let merged = 0x8007 & !write.mask[0] | write.units[0];
+    assert_eq!(merged, 0x80FF);
+    assert_eq!(mid.decode(&[merged]).unwrap(), Value::Uint(31));
 
     let count = scalar(image, "g_block.count");
     let write = count.encode(&Value::Bool(true)).unwrap();
