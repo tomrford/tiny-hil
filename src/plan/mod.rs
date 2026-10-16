@@ -4,13 +4,13 @@
 //! probe time as reading 30 words (docs/access-findings.md), so what a batch
 //! costs is mostly how many requests it takes. Reads are merged into blocks,
 //! reading through a gap where that is cheaper than another request and the
-//! gap lies in memory the image allocated. Writes are merged into contiguous
-//! runs; words that writes own only in part are read first and merged.
+//! gap lies in memory the image allocated. Writes are merged unit by unit,
+//! then into contiguous runs.
 //!
-//! Planning is pure: it neither talks to DSLite nor knows about priorities,
-//! which are the scheduler's. Addresses and lengths are in addressable units.
+//! Planning is pure: it neither talks to DSLite nor tracks which access
+//! lands where, which are the scheduler's. Addresses and lengths are in
+//! addressable units.
 
-mod error;
 mod read;
 mod write;
 
@@ -18,9 +18,7 @@ use std::time::Duration;
 
 use crate::symbols::Image;
 
-pub use error::PlanError;
-pub use read::ReadPlan;
-pub use write::{BlockWrite, WritePlan};
+pub use write::{BlockWrite, Word};
 
 /// A contiguous range of target memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

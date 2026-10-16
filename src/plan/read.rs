@@ -9,85 +9,25 @@
 
 use std::cmp::{Reverse, max};
 
-use super::{Block, PlanError, Planner, scaled};
-
-/// The requests for a batch of reads, and where each read lands in them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReadPlan {
-    /// One request each, in address order.
-    pub blocks: Vec<Block>,
-    /// Per requested read, in request order.
-    slots: Vec<Slot>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Slot {
-    block: usize,
-    offset: usize,
-    units: usize,
-}
-
-impl ReadPlan {
-    /// The units of each requested read, in request order, given the
-    /// replies to `blocks` in order.
-    pub fn split<'a>(&self, replies: &'a [Vec<u64>]) -> Result<Vec<&'a [u64]>, PlanError> {
-        if replies.len() != self.blocks.len() {
-            return Err(PlanError::Replies {
-                want: self.blocks.len(),
-                got: replies.len(),
-            });
-        }
-        for (block, reply) in self.blocks.iter().zip(replies) {
-            if reply.len() != block.units {
-                return Err(PlanError::ReplyLength {
-                    address: block.address,
-                    want: block.units,
-                    got: reply.len(),
-                });
-            }
-        }
-        Ok(self
-            .slots
-            .iter()
-            .map(|slot| match slot.units {
-                0 => &[][..],
-                units => &replies[slot.block][slot.offset..slot.offset + units],
-            })
-            .collect())
-    }
-}
+use super::{Block, Planner, scaled};
 
 impl Planner {
-    /// Plans reads of `reads`, which may overlap or repeat.
-    pub fn reads(&self, reads: &[Block]) -> ReadPlan {
-        let mut order: Vec<usize> = (0..reads.len()).filter(|&i| reads[i].units > 0).collect();
+    /// Plans reads of `reads`, which may overlap or repeat: the blocks to
+    /// request, in address order. Every read lies inside one of them.
+    pub fn reads(&self, reads: &[Block]) -> Vec<Block> {
+        let mut sorted: Vec<Block> = reads.iter().copied().filter(|r| r.units > 0).collect();
         // Longest first at one address, so shorter reads fall inside it.
-        order.sort_by_key(|&i| (reads[i].address, Reverse(reads[i].units)));
+        sorted.sort_by_key(|read| (read.address, Reverse(read.units)));
         let mut blocks: Vec<Block> = Vec::new();
-        let mut slots = vec![
-            Slot {
-                block: 0,
-                offset: 0,
-                units: 0,
-            };
-            reads.len()
-        ];
-        for index in order {
-            let read = reads[index];
+        for read in sorted {
             match blocks.last_mut() {
                 Some(block) if self.joins(block, read) => {
                     block.units = (max(block.end(), read.end()) - block.address) as usize;
                 }
                 _ => blocks.push(read),
             }
-            let block = blocks.len() - 1;
-            slots[index] = Slot {
-                block,
-                offset: (read.address - blocks[block].address) as usize,
-                units: read.units,
-            };
         }
-        ReadPlan { blocks, slots }
+        blocks
     }
 
     /// Whether `read`, which starts at or after `block`, belongs in it.
@@ -122,16 +62,17 @@ mod tests {
         }
     }
 
-    fn blocks(plan: &ReadPlan) -> Vec<(u64, usize)> {
-        plan.blocks.iter().map(|b| (b.address, b.units)).collect()
-    }
-
-    /// Replies where each unit holds its own address.
-    fn replies(plan: &ReadPlan) -> Vec<Vec<u64>> {
-        plan.blocks
-            .iter()
-            .map(|block| (block.address..block.end()).collect())
-            .collect()
+    fn plan(planner: &Planner, reads: &[Block]) -> Vec<(u64, usize)> {
+        let blocks = planner.reads(reads);
+        for read in reads.iter().filter(|read| read.units > 0) {
+            assert!(
+                blocks
+                    .iter()
+                    .any(|b| b.address <= read.address && read.end() <= b.end()),
+                "{read:?} not inside {blocks:?}"
+            );
+        }
+        blocks.iter().map(|b| (b.address, b.units)).collect()
     }
 
     #[test]
@@ -144,41 +85,26 @@ mod tests {
             Block::new(0x9004, 1),
             Block::new(0x9006, 0),
         ];
-        let plan = planner().reads(&reads);
-        assert_eq!(blocks(&plan), [(0x9000, 6)]);
-        let replies = replies(&plan);
-        let values = plan.split(&replies).unwrap();
-        // Request order, whatever the address order.
-        assert_eq!(
-            values,
-            [
-                &[0x9004, 0x9005][..],
-                &[0x9000],
-                &[0x9001, 0x9002],
-                &[0x9004, 0x9005],
-                &[0x9004],
-                &[],
-            ]
-        );
+        assert_eq!(plan(&planner(), &reads), [(0x9000, 6)]);
+        assert!(planner().reads(&[]).is_empty());
     }
 
     #[test]
     fn gaps_are_read_through_while_cheaper_than_a_request() {
         // 31 words cost 1.045 ms, under the 1.05 ms of a request; 32 do not.
-        let plan = planner().reads(&[
+        let reads = [
             Block::new(0x9000, 2),
             Block::new(0x9021, 1),
             Block::new(0x9042, 1),
-        ]);
-        assert_eq!(blocks(&plan), [(0x9000, 0x22), (0x9042, 1)]);
-        assert_eq!(plan.split(&replies(&plan)).unwrap()[1], [0x9021]);
+        ];
+        assert_eq!(plan(&planner(), &reads), [(0x9000, 0x22), (0x9042, 1)]);
     }
 
     #[test]
     fn gaps_outside_the_spans_are_never_read() {
         let mut planner = planner();
         planner.spans = Spans::new([Block::new(0x9000, 0x10), Block::new(0x9012, 0x10)]);
-        let plan = planner.reads(&[
+        let reads = [
             // Gap 0x9010..0x9012 is unallocated.
             Block::new(0x900E, 2),
             Block::new(0x9012, 1),
@@ -188,9 +114,9 @@ mod tests {
             Block::new(0x8000, 1),
             Block::new(0x8001, 1),
             Block::new(0x8003, 1),
-        ]);
+        ];
         assert_eq!(
-            blocks(&plan),
+            plan(&planner, &reads),
             [(0x8000, 2), (0x8003, 1), (0x900E, 2), (0x9012, 7)]
         );
     }
@@ -198,42 +124,15 @@ mod tests {
     #[test]
     fn blocks_are_capped_but_long_reads_stay_whole() {
         let reads: Vec<Block> = (0..100).map(|i| Block::new(0x9000 + i * 2, 2)).collect();
-        let plan = planner().reads(&reads);
         assert_eq!(
-            blocks(&plan),
+            plan(&planner(), &reads),
             [(0x9000, 64), (0x9040, 64), (0x9080, 64), (0x90C0, 8)]
         );
-        let replies = replies(&plan);
-        let values = plan.split(&replies).unwrap();
-        for (read, value) in reads.iter().zip(values) {
-            assert_eq!(value, [read.address, read.address + 1]);
-        }
-
-        let plan = planner().reads(&[
+        let reads = [
             Block::new(0x9000, 100),
             Block::new(0x9010, 4),
             Block::new(0x9064, 1),
-        ]);
-        assert_eq!(blocks(&plan), [(0x9000, 100), (0x9064, 1)]);
-    }
-
-    #[test]
-    fn replies_must_match_the_blocks() {
-        let plan = planner().reads(&[Block::new(0x9000, 2)]);
-        assert!(matches!(
-            plan.split(&[]),
-            Err(PlanError::Replies { want: 1, got: 0 })
-        ));
-        assert!(matches!(
-            plan.split(&[vec![0]]),
-            Err(PlanError::ReplyLength {
-                want: 2,
-                got: 1,
-                ..
-            })
-        ));
-        let empty = planner().reads(&[]);
-        assert!(empty.blocks.is_empty());
-        assert!(empty.split(&[]).unwrap().is_empty());
+        ];
+        assert_eq!(plan(&planner(), &reads), [(0x9000, 100), (0x9064, 1)]);
     }
 }

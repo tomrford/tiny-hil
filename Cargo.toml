@@ -18,6 +18,10 @@ thiserror = "2.0.21"
 tokio = { version = "=1.53.2", features = ["rt", "net", "process", "io-util", "sync", "time", "macros"] }
 tokio-tungstenite = "0.30.0"
 
+[dev-dependencies]
+# The same tokio, with a clock tests can pause and advance.
+tokio = { version = "=1.53.2", features = ["test-util"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 

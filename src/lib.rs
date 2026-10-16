@@ -2,4 +2,5 @@
 
 pub mod dslite;
 pub mod plan;
+pub mod scheduler;
 pub mod symbols;

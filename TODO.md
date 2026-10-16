@@ -52,9 +52,10 @@ Rough working list for early development.
       gaps between registers. The current target firmware uses driverlib's
       address macros (no register variables), so this only matters for
       other users; check on an image that uses the headers.
-- [ ] Planner: the 256-word block cap is a guess at latency against
-      per-request overhead (~9 % on a 1024-word read). Tune it with the
-      scheduler.
+- [ ] Scheduler on hardware: check that the 5 ms in-flight limit and the
+      256-word block cap reach the throughput and latency the fake probe
+      predicts (`tests/scheduler.rs`), and tune them. Writes may want more
+      in flight (16–32 to reach the floor, against about 4 here).
 - [x] Multi-word values tear while running: best effort, read once, odds
       documented (`docs/design.md`, Access planning). Still to decide:
       whether `--json` reports each value's estimated sampling window.

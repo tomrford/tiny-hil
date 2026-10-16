@@ -146,27 +146,41 @@ many requests it takes. The daemon therefore plans every batch of accesses
 and keeps its own queue instead of handing requests straight to DSLite.
 
 - **Planner** (`plan`): a pure function from the values to read or write to
-  the requests that do it, plus where each value lands in the replies.
+  the requests that do it.
   - Reads are sorted by address and merged into blocks. A gap between two
     reads is read through when that costs less than another request
     (about 30 words), but only where the gap lies inside memory the image
     itself allocated, so unmapped words and unrelated registers are never
     touched. Each gap is decided on its own, which is already the cheapest
     plan.
-  - Blocks are capped in length (a few hundred words), so a large read
+  - Blocks are capped in length (256 words, about 10 ms), so a large read
     cannot hold up urgent requests for long.
-  - Writes merge only into contiguous runs, never across gaps. Bitfields
-    sharing a word are merged first, and only words some of whose bits no
-    write owns are read back (read-modify-write).
-- **Scheduler** (`session`): keeps only a few milliseconds of estimated work
-  queued in DSLite, enough to keep the probe busy, and holds the rest
-  itself, by priority: interactive `get` and `set` first, then `wait`
-  conditions, then simulation ticks, then bulk reads. Whenever DSLite has
-  room, every pending read is planned together, so requests from different
-  clients share blocks without any added wait. Requests touching the same
-  address keep their order, which DSLite's FIFO then preserves. A request
-  is never answered from one already in flight: a value is always sampled
-  after it was asked for.
+  - Writes are merged word by word, so bitfields sharing a word become one
+    write, then into contiguous runs, never across gaps.
+- **Scheduler** (`scheduler`): keeps about 5 ms of estimated probe work in
+  DSLite (at least two requests, so the probe never waits between long
+  ones) and holds the rest itself, by priority: interactive `get` and
+  `set` first, then `wait` conditions, then simulation ticks, then bulk
+  reads. Whenever there is room, every waiting access of the top priority
+  is planned together and the request serving the oldest is sent, so
+  accesses from different clients share requests without any added wait.
+  - Accesses are split into parts (long reads into capped pieces, writes
+    into words), so one access can span several requests and one request
+    can serve several accesses. A failed request fails only the accesses
+    it served.
+  - An access overlapping an earlier waiting one, where either writes,
+    waits until that one is sent, and lends it its priority so an urgent
+    access never waits on a slow class. DSLite keeps send order, so a read
+    after a write sees the written value. DSLite calls are sent when made,
+    so send order is the scheduler's order.
+  - A word only partly written (a bitfield) is read, merged and written
+    back; later accesses to it wait for the write-back.
+  - An access is never served by a request sent before it arrived: a value
+    is always sampled after it was asked for.
+  - Against a fake probe charging the measured costs, 100 scattered
+    one-word reads take the 113 ms floor of back-to-back requests, 40 reads
+    arriving 0.2 ms apart share 8 requests, and an urgent read behind a
+    4096-word bulk read waits 14 ms instead of 150.
 - **Tearing** is best effort. Each value is read once. A multi-word value
   can tear if the firmware updates it in the ~28 µs between its words;
   retrying until two reads agree would fail for values updated at kHz
@@ -188,9 +202,10 @@ and keeps its own queue instead of handing requests straight to DSLite.
 | --- | --- |
 | `dslite` | Spawn and supervise DSLite; pipelined websocket protocol; typed core commands. |
 | `symbols` | ELF and DWARF (via `object` and `gimli`) to variables, paths, layouts; value encode and decode with range checks. |
-| `plan` | Batches of reads and writes to DSLite requests: coalescing, gap read-through, block caps, read-modify-write. |
+| `plan` | Batches of reads and writes to DSLite requests: coalescing, gap read-through, block caps, merging writes. |
+| `scheduler` | The request queue: priorities, work in flight, ordering, read-modify-write. |
 | `config` | `tiny-hil.toml`: target, program, defaults, timeout, simulation. |
-| `session` | The start sequence, flashing, and the request scheduler (priorities, queued-work limit). |
+| `session` | The start sequence and flashing. |
 | `daemon` | Lockfile, IPC server, idle timeout. |
 | `cli` | Commands and output formatting. |
 | `sim` | The simulation model and its tick loop. |

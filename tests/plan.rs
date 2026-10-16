@@ -1,67 +1,45 @@
 //! Planning against the fixture image's real layout and sections.
 
 use tiny_hil::plan::{Block, Planner};
-use tiny_hil::symbols::{Image, Scalar, Value};
+use tiny_hil::symbols::Image;
 
 fn fixture() -> Image {
     Image::open("testdata/fixture.out").unwrap()
 }
 
-/// Every readable scalar of a variable.
-fn scalars(image: &Image, name: &str) -> Vec<Scalar> {
+/// Every readable scalar of a variable, as the units to read.
+fn reads(image: &Image, name: &str) -> Vec<Block> {
     image
         .leaves(name)
         .unwrap()
         .iter()
         .filter_map(|leaf| image.scalar(leaf).ok())
+        .map(|scalar| Block::new(scalar.address, scalar.units))
         .collect()
 }
 
 #[test]
 fn a_struct_reads_as_one_block() {
     let image = fixture();
-    let planner = Planner::for_image(&image);
-    let scalars = scalars(&image, "g_block");
-    assert!(scalars.len() > 20);
-    let reads: Vec<Block> = scalars
-        .iter()
-        .map(|scalar| Block::new(scalar.address, scalar.units))
-        .collect();
-    let plan = planner.reads(&reads);
-    let block = image.lookup("g_block").unwrap();
-    assert_eq!(plan.blocks.len(), 1, "{:?}", plan.blocks);
-    assert_eq!(plan.blocks[0].address, block.address);
-    assert!(plan.blocks[0].units <= 42);
-
-    // Zeroed memory decodes as zero, through the plan.
-    let replies: Vec<Vec<u64>> = plan.blocks.iter().map(|b| vec![0; b.units]).collect();
-    for (scalar, units) in scalars.iter().zip(plan.split(&replies).unwrap()) {
-        let value = scalar.decode(units).unwrap();
-        assert!(
-            matches!(
-                value,
-                Value::Uint(0) | Value::Int(0) | Value::Bool(false) | Value::Enum { value: 0, .. }
-            ) || value == Value::Float(0.0),
-            "{}: {value}",
-            scalar.path
-        );
-    }
+    let reads = reads(&image, "g_block");
+    assert!(reads.len() > 20);
+    let blocks = Planner::for_image(&image).reads(&reads);
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert_eq!(blocks[0].address, image.lookup("g_block").unwrap().address);
+    assert!(blocks[0].units <= 42);
 }
 
 #[test]
 fn every_variable_reads_in_few_requests() {
     let image = fixture();
-    let planner = Planner::for_image(&image);
-    let mut reads = Vec::new();
+    let mut all = Vec::new();
     for variable in image.variables.iter().filter(|v| v.ty.is_ok()) {
-        for scalar in scalars(&image, &variable.qualified_name) {
-            reads.push(Block::new(scalar.address, scalar.units));
-        }
+        all.extend(reads(&image, &variable.qualified_name));
     }
-    let plan = planner.reads(&reads);
+    let blocks = Planner::for_image(&image).reads(&all);
     // .bss and .const are one span, `shared` another, 0x600 words away.
-    let summary: Vec<(u64, usize)> = plan.blocks.iter().map(|b| (b.address, b.units)).collect();
-    println!("{} reads -> {summary:x?}", reads.len());
-    assert_eq!(plan.blocks.len(), 2, "{summary:x?}");
-    assert!(plan.blocks[1].address >= 0x9800);
+    let summary: Vec<(u64, usize)> = blocks.iter().map(|b| (b.address, b.units)).collect();
+    assert!(all.len() > 60);
+    assert_eq!(blocks.len(), 2, "{summary:x?}");
+    assert!(blocks[1].address >= 0x9800);
 }
