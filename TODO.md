@@ -14,11 +14,14 @@ Rough working list for early development.
 
 ## Hardware questions
 
-- [x] Are 32-bit accesses (`bitSize` 32) atomic while running? No: they
-      tore as often as separate 16-bit reads (see `docs/design.md`).
-- [ ] Can debug writes reach CLA→CPU message RAM, and CLA-owned data RAM?
-- [ ] Access cost, concurrency, memory regions and consistency: see
-      [docs/access-research.md](docs/access-research.md).
+- [x] Are 32-bit accesses (`bitSize` 32) atomic while running? No: the
+      halves are read about 27 µs apart (see `docs/access-findings.md` 5.3).
+- [x] Can debug writes reach CLA→CPU message RAM, and CLA-owned data RAM?
+      Yes, while running (`docs/access-findings.md` 4.1).
+- [x] Access cost, concurrency, memory regions and consistency: see
+      [docs/access-findings.md](docs/access-findings.md).
+- [ ] The same measurements on a production-sized image (flash-resident,
+      symbols only), and with the probe unplugged mid-queue.
 - [ ] XDS110 firmware: DSLite 21 asks for 3.0.0.43. What does that mean for
       older CCS installs on the same probe?
 - [ ] Do the macOS and Linux DSLite builds behave like Windows?

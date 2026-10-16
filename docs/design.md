@@ -75,9 +75,11 @@ TI's Python and JavaScript scripting packages are thin clients of it.
 
 F280049C LaunchPad (on-board XDS110, 2-pin cJTAG), Windows. Measured with a
 raw websocket client and production-sized firmware, then rechecked with the
-Rust client (`examples/bench.rs`) on the RAM-loaded fixture. The Rust and Go
+Rust client (a since-removed benchmark example) on the RAM-loaded fixture. The Rust and Go
 clients measured the same on the same image; the 1024-word read took 64 ms
-there, against 41 ms with the production image.
+there, against 41 ms with the production image. These are early spot
+checks: [access-findings.md](access-findings.md) has the full
+measurements (the 64 against 41 ms came from the target's SYSCLK).
 
 | Operation | Halted | Running |
 | --- | --- | --- |
@@ -172,7 +174,9 @@ there, against 41 ms with the production image.
    hardware, before the prototype was removed.
 2. **Access research** on hardware ([access-research.md](access-research.md)):
    cost, concurrency and consistency of probe access, before anything that
-   plans or schedules accesses is designed.
+   plans or schedules accesses is designed. Measured in
+   [access-findings.md](access-findings.md); the production-sized image is
+   still open.
 3. **Session, daemon and CLI:** `up`, `down`, `status`, `get`, `set`, `flash`,
    `reset` and `wait`, with `--json`.
 4. **Simulation** from `tiny-hil.toml`.

@@ -32,17 +32,11 @@ C2000 compiler on `PATH`.
 
 ### Hardware
 
-`examples/bench.rs` measures access timings, checks writes and runs the
-32-bit tearing test. The fixture loads into RAM, so flash is left alone:
-
-```sh
-cargo run --release --example bench -- --ccxml board.ccxml --program testdata/fixture.out --load --scratch 0x9400 --toggle g_toggle
-```
-
-It is temporary, and goes once the access research in
-[docs/access-research.md](docs/access-research.md) replaces it. Hardware
-checks are written for a question, run, and deleted; only their results
-stay, in `docs/`.
+Access cost, concurrency and consistency on hardware are measured in
+[docs/access-findings.md](docs/access-findings.md), against the brief in
+[docs/access-research.md](docs/access-research.md). Hardware checks are
+written for a question, run, and deleted; only their results stay, in
+`docs/`.
 
 ## Disclaimer
 
