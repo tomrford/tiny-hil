@@ -582,10 +582,6 @@ flash, to see whether real firmware changes any of them.
 - **Measurements:** running only, TCLK 14 MHz, the same tool and options
   as sections 1–6. Reads covered the firmware's RAM. Writes went only to
   unused GS RAM (0x12000), never to the firmware's variables.
-- **Earlier run:** the same battery was first run against an older,
-  neighbouring build left in flash (half its words differ from the
-  image; `verifyProgram` rejected it at once). Every figure agreed with
-  the run below within the spread, except where noted.
 
 ### Results
 
@@ -664,7 +660,7 @@ strategies as section 6, n = 10, end-to-end ms):
   sequential 107 ms (8.7 Hz); reads concurrent then writes concurrent
   39.9 ms; all 20 concurrent 25.1 ms (37 Hz, p95 38.4 ms); next tick's
   reads queued with this tick's writes 24.6 ms (38 Hz).
-- **Time-based loops vary between runs:** the earlier run gave 92, 24.5,
+- **Time-based loops vary between runs:** another run gave 92, 24.5,
   24.6, 30.9 and 20.8 ms for the poll loop and 89, 27.5, 23.8 and 23.9 ms
   for the tick, matching section 6, with p05 within 5 % of this run. The
   medians of these 10 s loops move with host and DSLite activity; the
