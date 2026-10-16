@@ -46,6 +46,17 @@ Rough working list for early development.
 - [ ] `wait` semantics: condition syntax, poll rate, timeout output.
 - [ ] Simulation model in `tiny-hil.toml`: blocks vs expressions, tick
       rate, which signals it owns.
+- [ ] Planner: firmware using TI's bitfield headers places peripheral
+      register structures in sections with `#pragma DATA_SECTION`. If
+      those come out allocated, the planner reads through gaps between
+      registers. Check on an image that uses them; exclude them from the
+      read-through spans if unrequested register reads could matter.
+- [ ] Planner: one cost per word everywhere (RAM, ~30-word break-even).
+      Flash reads cost 2.4× more (~12 words); model it if flash-resident
+      constants get read often.
+- [ ] Planner: the 256-word block cap is a guess at latency against
+      per-request overhead (~9 % on a 1024-word read). Tune it with the
+      scheduler.
 - [x] Multi-word values tear while running: best effort, read once, odds
       documented (`docs/design.md`, Access planning). Still to decide:
       whether `--json` reports each value's estimated sampling window.

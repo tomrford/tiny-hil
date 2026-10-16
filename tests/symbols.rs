@@ -380,3 +380,39 @@ fn leaves_cover_every_scalar() {
     assert_eq!(image.leaves("g_sbits").unwrap().len(), 2);
     assert_eq!(image.leaves("g_block.grid[1]").unwrap().len(), 3);
 }
+
+/// Section addresses are in words and sizes converted from bytes: the
+/// linker places .stack (0x100 words), .bss, .const and `shared` as
+/// testdata/fixture.cmd says, and every variable lies inside one.
+#[test]
+fn sections_cover_the_variables() {
+    let image = &fixture();
+    let find = |name: &str| {
+        image
+            .sections
+            .iter()
+            .find(|section| section.name == name)
+            .unwrap_or_else(|| panic!("no section {name}: {:?}", image.sections))
+    };
+    let stack = find(".stack");
+    assert_eq!((stack.address, stack.units), (0x9000, 0x100));
+    assert_eq!(find("shared").address, 0x9800);
+    assert!(find(".text").address >= 0x8000);
+    assert!(
+        image.sections.iter().all(|s| !s.name.starts_with(".debug")),
+        "{:?}",
+        image.sections
+    );
+    for variable in &image.variables {
+        let size = image.ty(variable.ty.clone().unwrap()).size;
+        let inside = image.sections.iter().any(|section| {
+            variable.address >= section.address
+                && variable.address + size <= section.address + section.units
+        });
+        assert!(
+            inside,
+            "{} at {:#x}",
+            variable.qualified_name, variable.address
+        );
+    }
+}

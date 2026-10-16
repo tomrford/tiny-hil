@@ -16,7 +16,7 @@ use object::read::elf::FileHeader;
 use object::{Object, ObjectSection};
 
 use super::types::{BitField, Encoding, Enumerator, Field, Qualifiers, Type, TypeId, TypeKind};
-use super::{Image, Scope, SymbolsError, Variable, names};
+use super::{Image, Scope, Section, SymbolsError, Variable, names};
 
 type Reader<'data> = EndianSlice<'data, LittleEndian>;
 type Entry<'data> = DebuggingInformationEntry<Reader<'data>>;
@@ -119,8 +119,32 @@ pub(super) fn parse(data: &[u8]) -> Result<Image, SymbolsError> {
     Ok(Image {
         unit_bits,
         variables,
+        sections: sections(&file, unit_bits)?,
         types,
     })
+}
+
+/// Allocated, non-empty sections. ELF section addresses are in addressable
+/// units but sizes are in bytes, also on C28x.
+fn sections(file: &object::File<'_>, unit_bits: u32) -> Result<Vec<Section>, SymbolsError> {
+    let unit_bytes = u64::from(unit_bits / 8);
+    let mut sections = Vec::new();
+    for section in file.sections() {
+        let object::SectionFlags::Elf { sh_flags, .. } = section.flags() else {
+            continue;
+        };
+        let units = section.size() / unit_bytes;
+        if sh_flags.0 & object::elf::SHF_ALLOC.0 == 0 || units == 0 {
+            continue;
+        }
+        sections.push(Section {
+            name: section.name()?.to_owned(),
+            address: section.address(),
+            units,
+        });
+    }
+    sections.sort_by_key(|section| section.address);
+    Ok(sections)
 }
 
 struct Candidate {

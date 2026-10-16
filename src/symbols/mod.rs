@@ -31,7 +31,18 @@ pub struct Image {
     pub unit_bits: u32,
     /// Every fixed-address variable, sorted by address, then qualified name.
     pub variables: Vec<Variable>,
+    /// The sections the image places in target memory, sorted by address.
+    pub sections: Vec<Section>,
     types: Vec<Type>,
+}
+
+/// An allocated ELF section: code, initialised or zeroed data, the stack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub name: String,
+    pub address: u64,
+    /// Length in addressable units.
+    pub units: u64,
 }
 
 /// A variable with a fixed address.
@@ -288,6 +299,7 @@ mod tests {
         Image {
             unit_bits: 16,
             variables,
+            sections: Vec::new(),
             types,
         }
     }

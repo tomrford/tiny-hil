@@ -93,6 +93,19 @@ pub struct Write {
 }
 
 impl Write {
+    /// A write of `units` owning the bits in `mask`, for tests elsewhere in
+    /// the crate.
+    #[cfg(test)]
+    pub(crate) fn from_parts(address: u64, units: &[u64], mask: &[u64]) -> Self {
+        Self {
+            address,
+            units: units.to_vec(),
+            mask: mask.to_vec(),
+            partial: mask.iter().any(|&mask| mask != 0xFFFF),
+            path: "test".to_owned(),
+        }
+    }
+
     /// Whether neighbouring bits in the same units must be preserved.
     pub fn is_partial(&self) -> bool {
         self.partial
