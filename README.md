@@ -5,8 +5,9 @@ runs on a real development board, and the on-board debug probe is the I/O
 channel. A CLI boots the target, then reads and writes the firmware's own C
 variables over JTAG while it runs.
 
-Status: alpha. The `dslite` client and the `symbols` reader are checked on
-hardware; the CLI and daemon are new and not yet. The design is in
+Status: alpha. The CLI and daemon have run against real firmware on a
+board under Windows, where start, restart, defaults, get, set and the idle
+exit all work; macOS and Linux hosts are not yet checked. The design is in
 [docs/design.md](docs/design.md), symbol resolution results in
 [docs/symbols-findings.md](docs/symbols-findings.md), and open points in
 [TODO.md](TODO.md).
@@ -21,6 +22,17 @@ hardware; the CLI and daemon are new and not yet. The design is in
 - Firmware built with `--symdebug:dwarf --symdebug:dwarf_version=4`.
 - The debug probe's USB drivers, installed by CCS.
 
+## Install
+
+There are no prebuilt binaries yet. From a clone, with Rust 1.99 or later:
+
+```sh
+cargo install --path .
+```
+
+This puts `tiny-hil` in Cargo's bin folder (`~/.cargo/bin`), which rustup
+adds to `PATH`.
+
 ## Usage
 
 ```sh
@@ -33,6 +45,11 @@ tiny-hil stop
 
 Every command prints JSON. `tiny-hil.toml` holds the program, the `.ccxml`
 and the defaults; see the CLI section of [docs/design.md](docs/design.md).
+
+`restart` never reflashes: it resets the image that `start` flashed. After
+rebuilding the firmware, run `stop`, then `start`. The daemon stops by
+itself after 30 minutes without a command (`[daemon] idle_timeout`),
+leaving the target running.
 
 ## Development
 

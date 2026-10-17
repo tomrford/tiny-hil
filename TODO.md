@@ -44,6 +44,12 @@ Rough working list for early development.
       the target paused on the way out is fine: it is only paused between
       `run_to` and the defaults being written, during `start` or
       `restart`, so the resume before disconnecting could go too.
+- [ ] JSON arguments from Windows shells: Windows PowerShell 5.1 (and
+      PowerShell 7 before 7.3) drop the inner double quotes when calling a
+      native exe, so `tiny-hil set '{"g_mode": "RUN"}'` would arrive as
+      `{g_mode: RUN}`, and cmd needs `"{\"g_mode\": \"RUN\"}"`. Check
+      `set` and `get '[...]'` in `powershell.exe`, `pwsh` and cmd on the
+      bench; if they break, read the JSON from stdin with `set -`.
 - [ ] A failed load (for example a `.ccxml` for the wrong device): what
       state is the target left in, and is setting it running right?
 

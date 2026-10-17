@@ -29,7 +29,7 @@ pub const DEFAULT_RUN_TO: &str = "main";
 pub const DSLITE_VAR: &str = "TINY_HIL_DSLITE";
 
 /// How long the daemon waits without a request before it exits.
-pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Everything the daemon needs, with absolute paths.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

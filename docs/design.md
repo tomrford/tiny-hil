@@ -121,7 +121,7 @@ in [access-findings.md](access-findings.md). What shapes the design:
   releases the lock when the daemon exits, so there is no stale lock.
 - **Exits:** on `stop`, after a failed `restart`, when DSLite runs past a
   time limit (it is then still busy, and runs commands in order) or goes
-  away, and after 10 minutes without a request (configurable). It sets the
+  away, and after 30 minutes without a request (configurable). It sets the
   target running on the way out if it is halted, as it does after a failed
   start once the core is connected, then disconnects the core: DSLite
   killed while connected can leave the probe failing the next connect
@@ -285,7 +285,7 @@ ccxml = "targetConfigs/F280049C.ccxml"
 # boot_timeout = "5s"
 
 [daemon]
-# idle_timeout = "10m"
+# idle_timeout = "30m"
 
 [defaults]
 # Written after every boot, before the target runs. The same shape as `set`.
