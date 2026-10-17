@@ -1,14 +1,9 @@
-use std::path::PathBuf;
-
 use thiserror::Error;
 use tokio_tungstenite::tungstenite;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum DsliteError {
-    #[error("no DSLite found under {}", display_paths(searched))]
-    NotFound { searched: Vec<PathBuf> },
-
     #[error("{context}: {source}")]
     Io {
         context: String,
@@ -53,12 +48,4 @@ pub enum DsliteError {
 
     #[error("no core {name:?} in [{}]", cores.join(", "))]
     NoCore { name: String, cores: Vec<String> },
-}
-
-fn display_paths(paths: &[PathBuf]) -> String {
-    paths
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
 }

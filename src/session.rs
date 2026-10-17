@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime};
 use futures_util::{StreamExt, stream};
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::watch;
 use tokio::time::{Instant, interval_at, timeout};
 
 use crate::config::Settings;
@@ -45,6 +46,7 @@ pub struct Session {
     version: Version,
     core: Core,
     signals: Signals,
+    state: watch::Receiver<TargetState>,
     defaults: Vec<(String, Write)>,
     /// The program's size and modification time when it was loaded.
     stamp: Option<(u64, SystemTime)>,
@@ -60,8 +62,18 @@ impl Session {
     pub async fn start(settings: Settings, progress: &dyn Fn(&str)) -> Result<Self, Failure> {
         settings.check_files()?;
         let image = Image::open(&settings.program)?;
+        if image.functions.binary_search(&settings.run_to).is_err() {
+            return Err(Failure::new(
+                Kind::Config,
+                format!(
+                    "run_to: {} has no function {}",
+                    settings.program.display(),
+                    settings.run_to
+                ),
+            ));
+        }
         let defaults = signals::encode(&image, &settings.defaults)?;
-        let dslite = find_dslite()?;
+        let dslite = settings.dslite.clone().expect("check_files found DSLite");
         let stamp = stamp(&settings.program);
 
         progress(&format!("starting {}", dslite.display()));
@@ -80,7 +92,7 @@ impl Session {
         .await?
         .map_err(|err| {
             Failure::new(
-                Kind::Target,
+                Kind::Config,
                 format!(
                     "{} lacks the scripting API of CCS 20 or later: {err}",
                     dslite.display()
@@ -120,12 +132,15 @@ impl Session {
 
         let planner = Planner::for_image(&image);
         let scheduler = Scheduler::spawn(core.clone(), planner, DEFAULT_LIMIT);
-        let session = Self {
+        let mut session = Self {
             settings,
             dslite,
             version,
             core,
             signals: Signals::new(image, scheduler),
+            // Flashing runs and halts the core dozens of times, so its
+            // state is followed once the target is up.
+            state: watch::channel(TargetState::default()).1,
             defaults,
             stamp,
             _process: process,
@@ -133,36 +148,52 @@ impl Session {
         if let Err(failure) = session.boot(debugger.connection(), progress).await {
             // After a time limit DSLite is still busy, so it could not.
             if failure.kind != Kind::Lost {
-                session.resume().await;
+                session.release().await;
             }
             return Err(failure);
         }
+        session.state = watch_state(&session.core);
         Ok(session)
     }
 
-    /// Programs the image, then runs the restart sequence.
+    /// Sets the run-to label, programs the image, then runs the restart
+    /// sequence.
     async fn boot(&self, root: &Connection, progress: &dyn Fn(&str)) -> Result<(), Failure> {
+        // Where a restart halts to write the defaults.
+        within(
+            COMMAND_TIMEOUT,
+            "setting the run-to label",
+            self.core
+                .set_setting("AutoRunToLabelName", &self.settings.run_to),
+        )
+        .await??;
         let program = &self.settings.program;
         progress(&format!("flashing {}", program.display()));
         let events = [root.subscribe(), self.core.connection().subscribe()];
-        // DSLite runs to `main` after loading, as after a restart.
+        // DSLite runs to `run_to` after loading, as after a restart.
         within(
             LOAD_TIMEOUT + self.settings.boot_timeout,
-            "loading the program and running to main",
+            &format!(
+                "loading the program and running to {}",
+                self.settings.run_to
+            ),
             reporting(self.core.load_program(program), events, progress),
         )
         .await??;
-        progress("resetting, running to main and writing the defaults");
+        progress(&format!(
+            "resetting, running to {} and writing the defaults",
+            self.settings.run_to
+        ));
         self.restart().await
     }
 
-    /// Resets the target, runs it to `main`, writes the defaults and lets it
-    /// run.
+    /// Resets the target, runs it to `run_to`, writes the defaults and lets
+    /// it run.
     pub async fn restart(&self) -> Result<(), Failure> {
         within(COMMAND_TIMEOUT, "resetting the target", self.core.reset()).await??;
         within(
             self.settings.boot_timeout,
-            "running to main",
+            &format!("running to {}", self.settings.run_to),
             self.core.restart(),
         )
         .await?
@@ -190,6 +221,56 @@ impl Session {
         matches!(timeout(RESUME_TIMEOUT, resume).await, Ok(Ok(())))
     }
 
+    /// Lets go of the target as the daemon exits: sets it running (see
+    /// [`Session::resume`]), then disconnects. DSLite killed while still
+    /// connected can leave the probe failing the next connect with error
+    /// -261 for a few seconds, or until it is reset; a failed disconnect is
+    /// logged, as nothing else can be done. Returns whether the target is
+    /// running.
+    pub async fn release(&self) -> bool {
+        let running = self.resume().await;
+        if !matches!(
+            timeout(RESUME_TIMEOUT, self.core.disconnect()).await,
+            Ok(Ok(()))
+        ) {
+            eprintln!("could not disconnect the core: the next start may need the probe reset");
+        }
+        running
+    }
+
+    /// Fails if the core has halted since it was set running: the firmware
+    /// hit a breakpoint, or reset and stopped in the boot ROM, so the values
+    /// read are stale and those written do nothing.
+    ///
+    /// DSLite answers `isHalted` from its own state without touching the
+    /// target (well under 2 ms). While the probe is idle it can take seconds
+    /// to notice a halt; the memory access just made shows it, and DSLite
+    /// runs commands in order, so asking after the access sees the halt.
+    async fn check_running(&self) -> Result<(), Failure> {
+        let halted = within(
+            COMMAND_TIMEOUT,
+            "reading the target's state",
+            self.core.is_halted(),
+        )
+        .await??;
+        if !halted {
+            return Ok(());
+        }
+        let state = self.state.borrow().clone();
+        let description = if state.halted {
+            state.description
+        } else {
+            "halted".to_owned()
+        };
+        Err(Failure::new(
+            Kind::Halted,
+            format!(
+                "the target is halted ({description}): the firmware stopped, or reset and did \
+                 not boot; run `tiny-hil restart`"
+            ),
+        ))
+    }
+
     /// Whether the connection to DSLite has ended.
     pub fn is_closed(&self) -> bool {
         self.core.connection().is_closed()
@@ -200,16 +281,24 @@ impl Session {
         self.core.connection().closed().await.to_string()
     }
 
-    /// Reads every scalar under `paths`.
+    /// Reads every scalar under `paths`. Fails if the target has halted.
     pub async fn get(&self, paths: &[String]) -> Result<Map<String, Json>, Failure> {
-        within(COMMAND_TIMEOUT, "reading", self.signals.get(paths)).await?
+        let values = within(COMMAND_TIMEOUT, "reading", self.signals.get(paths)).await??;
+        self.check_running().await?;
+        Ok(values)
     }
 
     /// Writes a `set` object: nothing unless every value fits, then each
-    /// value on its own.
+    /// value on its own. Fails if the target has halted, or its state
+    /// cannot be read, though the values were written.
     pub async fn set(&self, values: &Map<String, Json>) -> Result<(), Failure> {
         let writes = signals::encode(self.signals.image(), values)?;
-        within(COMMAND_TIMEOUT, "writing", self.signals.set(writes)).await?
+        within(COMMAND_TIMEOUT, "writing", self.signals.set(writes)).await??;
+        self.check_running().await.map_err(|mut failure| {
+            failure.message.push_str(" (the values were written)");
+            failure.written = values.keys().cloned().collect();
+            failure
+        })
     }
 
     /// What the daemon serves, for `status`.
@@ -233,23 +322,43 @@ impl Session {
     }
 }
 
-/// DSLite from `PATH`, else from the newest CCS install in its default
-/// location.
-pub fn find_dslite() -> Result<PathBuf, Failure> {
-    let on_path = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|dir| dir.join(dslite::EXECUTABLE))
-            .find(|file| file.is_file())
+/// What DSLite last said about the core.
+#[derive(Clone, Debug, Default)]
+struct TargetState {
+    halted: bool,
+    /// Such as `Running` or `Suspended - S/W Breakpoint`.
+    description: String,
+}
+
+/// Follows the core's `targetState.changed` events, logging when it halts
+/// or runs, for the reason a command reports.
+fn watch_state(core: &Core) -> watch::Receiver<TargetState> {
+    let (sender, receiver) = watch::channel(TargetState::default());
+    let mut events = core.connection().subscribe();
+    tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(event) if event.name == "targetState.changed" => {
+                    let state = TargetState {
+                        halted: event.data["state"]["executionState"] == "Halted",
+                        description: event.data["description"]
+                            .as_str()
+                            .unwrap_or("halted")
+                            .to_owned(),
+                    };
+                    if state.halted != sender.borrow().halted {
+                        eprintln!("target: {}", state.description);
+                    }
+                    if sender.send(state).is_err() {
+                        return;
+                    }
+                }
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            }
+        }
     });
-    match on_path {
-        Some(path) => Ok(path),
-        None => dslite::locate().map_err(|err| {
-            Failure::new(
-                Kind::Config,
-                format!("{} is not on PATH, and {err}", dslite::EXECUTABLE),
-            )
-        }),
-    }
+    receiver
 }
 
 fn stamp(path: &std::path::Path) -> Option<(u64, SystemTime)> {
@@ -278,18 +387,57 @@ async fn reporting<T>(
     let start = Instant::now();
     let mut ticks = interval_at(start + HEARTBEAT, HEARTBEAT);
     let mut work = pin!(work);
+    let mut steps = Steps::default();
     loop {
         tokio::select! {
             output = &mut work => return output,
             Some(event) = events.next() => {
-                if event.name == "progress.update" {
-                    progress(&format!("DSLite: {}", event.data));
+                if event.name == "progress.update"
+                    && let Some(line) = steps.line(&event.data)
+                {
+                    progress(&line);
                 }
             }
             _ = ticks.tick() => {
                 progress(&format!("still loading after {} s", start.elapsed().as_secs()));
             }
         }
+    }
+}
+
+/// Shapes DSLite's `progress.update` events into a few lines. A load sends
+/// about 150: one per flash sector erased and one per percent of loading
+/// symbols, each naming the whole program path. This keeps the first of
+/// each activity, every 25 % after it, and its end.
+#[derive(Debug, Default)]
+struct Steps {
+    /// The activity last reported, and the percent it was at.
+    last: Option<(String, i64)>,
+}
+
+impl Steps {
+    fn line(&mut self, data: &Json) -> Option<String> {
+        let name = data["name"].as_str()?;
+        // "Loading Program: <path>": `start` has already named the file.
+        let name = name.split_once(": ").map_or(name, |(name, _)| name);
+        let percent = data["percent"].as_i64().unwrap_or(0);
+        let complete = data["isComplete"].as_bool().unwrap_or(false);
+        let report = match &self.last {
+            Some((last, at)) if last == name => complete || percent >= at + 25,
+            _ => true,
+        };
+        if !report {
+            return None;
+        }
+        self.last = Some((name.to_owned(), percent));
+        let detail = data["subActivity"].as_str().unwrap_or_default().trim();
+        Some(if complete {
+            format!("{name}: done")
+        } else if detail.is_empty() {
+            format!("{name}: {percent}%")
+        } else {
+            format!("{name}: {percent}%, {detail}")
+        })
     }
 }
 
@@ -301,4 +449,49 @@ async fn within<T>(
     timeout(limit, future)
         .await
         .map_err(|_| Failure::new(Kind::Lost, format!("{doing} took longer than {limit:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_keeps_a_few_lines_per_activity() {
+        let update = |name: &str, percent: i64, detail: &str, complete: bool| {
+            json!({
+                "id": 1, "isCancellable": true, "isComplete": complete,
+                "isFirstUpdate": false, "name": name, "percent": percent,
+                "subActivity": detail, "task": "probe/C28xx_CPU1",
+            })
+        };
+        let load = "Loading Program: /build/app.out";
+        let mut steps = Steps::default();
+        let mut lines = Vec::new();
+        for data in [
+            update(load, 0, "", false),
+            update(load, 0, "Preparing ... ", false),
+            update("Erasing Flash", 0, "", false),
+            update("Erasing Flash", 2, "Erasing Bank 0, Sector 1", false),
+            update("Erasing Flash", 50, "Erasing Bank 1, Sector 0", false),
+            update("Erasing Flash", 52, "Erasing Bank 1, Sector 1", false),
+            update("Erasing Flash", 94, "Erasing Bank 1, Sector 15", true),
+            update(load, 41, ".text: 32752 of 60156 at 0x8e100", false),
+            update(load, 77, "Finished", false),
+            update(load, 77, "Setting PC to entry point.", true),
+        ] {
+            lines.extend(steps.line(&data));
+        }
+        assert_eq!(
+            lines,
+            [
+                "Loading Program: 0%",
+                "Erasing Flash: 0%",
+                "Erasing Flash: 50%, Erasing Bank 1, Sector 0",
+                "Erasing Flash: done",
+                "Loading Program: 41%, .text: 32752 of 60156 at 0x8e100",
+                "Loading Program: 77%, Finished",
+                "Loading Program: done",
+            ]
+        );
+    }
 }

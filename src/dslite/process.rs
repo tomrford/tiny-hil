@@ -1,6 +1,6 @@
-//! Finding and running the DSLite executable.
+//! Running the DSLite executable.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -11,49 +11,8 @@ use tokio::process::{Child, Command};
 
 use super::DsliteError;
 
-/// The DSLite executable file name on this platform.
-pub const EXECUTABLE: &str = if cfg!(windows) {
-    "DSLite.exe"
-} else {
-    "DSLite"
-};
-
 /// Bytes of DSLite's stderr kept for error reports.
 const STDERR_TAIL: usize = 4096;
-
-/// Returns the DSLite of the newest CCS installation in the default install
-/// locations. Version support is checked after connecting, not here.
-pub fn locate() -> Result<PathBuf, DsliteError> {
-    let mut roots = vec![PathBuf::from(if cfg!(windows) {
-        r"C:\ti"
-    } else if cfg!(target_os = "macos") {
-        "/Applications/ti"
-    } else {
-        "/opt/ti"
-    })];
-    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
-        roots.push(PathBuf::from(home).join("ti"));
-    }
-    // Install folders are named ccs<version digits>, e.g. ccs2101 for 21.0.1.
-    let newest = roots
-        .iter()
-        .filter_map(|root| std::fs::read_dir(root).ok())
-        .flatten()
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name();
-            let version: u32 = name.to_str()?.strip_prefix("ccs")?.parse().ok()?;
-            let path = entry
-                .path()
-                .join("ccs/ccs_base/DebugServer/bin")
-                .join(EXECUTABLE);
-            path.is_file().then_some((version, path))
-        })
-        .max();
-    newest
-        .map(|(_, path)| path)
-        .ok_or(DsliteError::NotFound { searched: roots })
-}
 
 /// A running DSLite server. Dropping it kills the process.
 #[derive(Debug)]

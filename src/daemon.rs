@@ -307,10 +307,55 @@ fn spawn(settings: &Settings, dir: &Path) -> Result<Child, Failure> {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        keep_std_handles_from_children();
     }
     command
         .spawn()
         .map_err(|err| failed("starting the daemon", err))
+}
+
+/// Stops the daemon from inheriting the standard handles of `start`.
+///
+/// Windows children inherit every inheritable handle of their parent, not
+/// only the stdio they are given. `start`'s own stdout and stderr are
+/// inheritable when its caller made them pipes, so without this the daemon
+/// would hold the write ends open for its whole life, and a caller reading
+/// them to the end (`tiny-hil start | ...`, or an agent's shell capturing
+/// output) would wait until the daemon exits. Unix replaces the child's
+/// descriptors 0 to 2 with the ones it is given, so it has no such leak.
+///
+/// The standard library offers no safe way to change a handle's
+/// inheritance (`CommandExt::inherit_handles` is unstable, and would also
+/// keep the daemon's own stdio from it), so this is the crate's one
+/// `unsafe` call.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn keep_std_handles_from_children() {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+    }
+    let handles = [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ];
+    for handle in handles {
+        if handle.is_null() {
+            continue;
+        }
+        // SAFETY: the handle is one of this process's standard handles,
+        // valid for its lifetime, and only its inherit flag changes; a
+        // handle that cannot take the flag (a console) makes the call fail,
+        // which is harmless. The caller's own copy of the handle is not
+        // affected.
+        unsafe {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
 }
 
 /// Runs the daemon: brings the target up, then serves until it exits.
@@ -348,7 +393,7 @@ pub async fn serve(settings: Settings) -> Result<(), Failure> {
     drop(listener);
     let _ = std::fs::remove_file(port_file(&dir));
     // A failed restart can leave the target halted at reset or at `main`.
-    if !session.resume().await {
+    if !session.release().await {
         eprintln!("could not make sure the target is running");
     }
     Ok(())

@@ -14,7 +14,8 @@ hardware; the CLI and daemon are new and not yet. The design is in
 ## Requirements
 
 - A Code Composer Studio 20 or later install, which provides `DSLite`,
-  found on `PATH` or in the default install location. The CCS version used
+  passed to `start` as `--dslite` or set in `TINY_HIL_DSLITE`
+  (`<install>/ccs/ccs_base/DebugServer/bin/DSLite`). The CCS version used
   to build your firmware does not matter. Only the `.out` and a `.ccxml`
   target configuration are needed.
 - Firmware built with `--symdebug:dwarf --symdebug:dwarf_version=4`.

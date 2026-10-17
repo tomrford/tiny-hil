@@ -17,8 +17,16 @@ use crate::error::{Failure, Kind};
 
 pub const FILE_NAME: &str = "tiny-hil.toml";
 
-/// How long a restart may take to reach `main`.
+/// How long a restart may take to reach `run_to`.
 pub const DEFAULT_BOOT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Where a restart halts to write the defaults.
+pub const DEFAULT_RUN_TO: &str = "main";
+
+/// The environment variable naming the DSLite executable, behind `start
+/// --dslite`. It is not searched for: installs can be anywhere, and a
+/// toolchain manager such as mise can set the variable.
+pub const DSLITE_VAR: &str = "TINY_HIL_DSLITE";
 
 /// How long the daemon waits without a request before it exits.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -28,11 +36,17 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 pub struct Settings {
     /// The file these came from, if any.
     pub file: Option<PathBuf>,
+    /// DSLite, from `start --dslite` or [`DSLITE_VAR`]; only `start` needs
+    /// it.
+    pub dslite: Option<PathBuf>,
     pub program: PathBuf,
     pub ccxml: PathBuf,
     /// The core to debug: a full DSLite name or its last part, such as
     /// `C28xx_CPU1`. `None` takes the first C28x core.
     pub core: Option<String>,
+    /// The function a restart runs to and halts at to write the defaults:
+    /// `main`, or one called after the firmware's own initialisation.
+    pub run_to: String,
     #[serde(with = "humantime_serde")]
     pub boot_timeout: Duration,
     #[serde(with = "humantime_serde")]
@@ -46,6 +60,7 @@ pub struct Settings {
 pub struct Overrides {
     pub program: Option<PathBuf>,
     pub ccxml: Option<PathBuf>,
+    pub dslite: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -65,6 +80,7 @@ struct Target {
     program: Option<PathBuf>,
     ccxml: Option<PathBuf>,
     core: Option<String>,
+    run_to: Option<String>,
     #[serde(default, with = "humantime_serde")]
     boot_timeout: Option<Duration>,
 }
@@ -125,9 +141,17 @@ pub fn load(config: Option<&Path>, overrides: &Overrides, cwd: &Path) -> Result<
     };
     Ok(Settings {
         file: file.map(|file| absolute(&file)),
+        dslite: overrides
+            .dslite
+            .as_ref()
+            .map(|path| absolute(&cwd.join(path))),
         program: absolute(&program),
         ccxml: absolute(&ccxml),
         core: parsed.target.core,
+        run_to: parsed
+            .target
+            .run_to
+            .unwrap_or_else(|| DEFAULT_RUN_TO.to_owned()),
         boot_timeout: parsed.target.boot_timeout.unwrap_or(DEFAULT_BOOT_TIMEOUT),
         idle_timeout: parsed.daemon.idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT),
         defaults: defaults(parsed.defaults)?,
@@ -135,8 +159,31 @@ pub fn load(config: Option<&Path>, overrides: &Overrides, cwd: &Path) -> Result<
 }
 
 impl Settings {
-    /// Fails unless the program and target configuration exist.
+    /// Fails unless DSLite, the program and the target configuration exist.
     pub fn check_files(&self) -> Result<(), Failure> {
+        let example = if cfg!(windows) {
+            r"C:\ti\ccs2100\ccs\ccs_base\DebugServer\bin\DSLite.exe"
+        } else {
+            "/opt/ti/ccs2100/ccs/ccs_base/DebugServer/bin/DSLite"
+        };
+        match &self.dslite {
+            None => {
+                return Err(Failure::new(
+                    Kind::Config,
+                    format!(
+                        "no DSLite: pass --dslite or set {DSLITE_VAR} to the DSLite of a CCS \
+                         20 or later install, such as {example}"
+                    ),
+                ));
+            }
+            Some(path) if !path.is_file() => {
+                return Err(Failure::new(
+                    Kind::Config,
+                    format!("DSLite: {} does not exist", path.display()),
+                ));
+            }
+            Some(_) => {}
+        }
         for path in [&self.program, &self.ccxml] {
             if !path.is_file() {
                 return Err(Failure::new(
@@ -214,6 +261,7 @@ mod tests {
 program = "build/app.out"
 ccxml = "target.ccxml"
 core = "C28xx_CPU1"
+run_to = "app_ready"
 boot_timeout = "2s"
 
 [daemon]
@@ -232,6 +280,7 @@ idle_timeout = "1m"
         assert_eq!(settings.program, dir.join("build/app.out"));
         assert_eq!(settings.ccxml, dir.join("target.ccxml"));
         assert_eq!(settings.core.as_deref(), Some("C28xx_CPU1"));
+        assert_eq!(settings.run_to, "app_ready");
         assert_eq!(settings.boot_timeout, Duration::from_secs(2));
         assert_eq!(settings.idle_timeout, Duration::from_secs(60));
         assert_eq!(
@@ -248,6 +297,7 @@ idle_timeout = "1m"
         let overrides = Overrides {
             program: Some("other.out".into()),
             ccxml: None,
+            dslite: None,
         };
         let settings = load(None, &overrides, &dir.join("sub")).unwrap();
         assert_eq!(settings.program, dir.join("sub/other.out"));
@@ -260,16 +310,43 @@ idle_timeout = "1m"
         let overrides = Overrides {
             program: Some("a.out".into()),
             ccxml: Some("a.ccxml".into()),
+            dslite: None,
         };
         let settings = load(None, &overrides, &dir.join("sub")).unwrap();
         assert_eq!(settings.file, None);
         assert_eq!(settings.program, dir.join("sub/a.out"));
         assert_eq!(settings.boot_timeout, DEFAULT_BOOT_TIMEOUT);
+        assert_eq!(settings.run_to, DEFAULT_RUN_TO);
         assert!(settings.defaults.is_empty());
 
         let err = load(None, &Overrides::default(), &dir).unwrap_err();
         assert_eq!(err.kind, Kind::Config);
         assert!(err.message.contains("--program"), "{err}");
+    }
+
+    #[test]
+    fn checks_dslite_first() {
+        let dir = temp();
+        for file in ["a.out", "a.ccxml", "DSLite"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let overrides = Overrides {
+            program: Some("a.out".into()),
+            ccxml: Some("a.ccxml".into()),
+            dslite: None,
+        };
+        let mut settings = load(None, &overrides, &dir).unwrap();
+        for (dslite, expected) in [
+            (None, "pass --dslite or set TINY_HIL_DSLITE"),
+            (Some(dir.join("missing")), "does not exist"),
+        ] {
+            settings.dslite = dslite;
+            let err = settings.check_files().unwrap_err();
+            assert_eq!(err.kind, Kind::Config);
+            assert!(err.message.contains(expected), "{err}");
+        }
+        settings.dslite = Some(dir.join("DSLite"));
+        settings.check_files().unwrap();
     }
 
     #[test]

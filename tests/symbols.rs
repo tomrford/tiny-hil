@@ -416,3 +416,22 @@ fn sections_cover_the_variables() {
         );
     }
 }
+
+/// `run_to` labels are checked against these.
+#[test]
+fn functions_come_from_the_symbol_table() {
+    let image = fixture();
+    for name in ["main", "fixture_init"] {
+        assert!(
+            image.functions.binary_search(&name.to_owned()).is_ok(),
+            "{name} in {:?}",
+            image.functions
+        );
+    }
+    assert!(
+        image
+            .functions
+            .binary_search(&"g_block".to_owned())
+            .is_err()
+    );
+}

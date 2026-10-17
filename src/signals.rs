@@ -49,16 +49,25 @@ impl Signals {
     /// Writes values already checked by [`encode`], each as its own access.
     /// They are submitted together, so the scheduler still plans them into
     /// shared requests, but each value is written or fails on its own. A
-    /// failure lists the paths written and those not.
+    /// failure lists the paths written and those not, in the order given.
+    ///
+    /// They are submitted by address, so the scheduler, which sends the
+    /// oldest access's run first, writes them in increasing address order
+    /// whatever order they came in: firmware can put a flag or counter after
+    /// the data it guards.
     pub async fn set(&self, writes: Vec<(String, Write)>) -> Result<(), Failure> {
         let count = writes.len();
-        let pending = writes.into_iter().map(|(path, write)| {
+        let mut writes: Vec<(usize, (String, Write))> = writes.into_iter().enumerate().collect();
+        writes.sort_by_key(|(_, (_, write))| write.address);
+        let pending = writes.into_iter().map(|(index, (path, write))| {
             let done = self.scheduler.write(Priority::Interactive, vec![write]);
-            async move { (path, done.await) }
+            async move { (index, path, done.await) }
         });
+        let mut results = join_all(pending).await;
+        results.sort_by_key(|(index, ..)| *index);
         let mut written = Vec::new();
         let mut errors = Vec::new();
-        for (path, result) in join_all(pending).await {
+        for (_, path, result) in results {
             match result {
                 Ok(()) => written.push(path),
                 Err(err) => errors.push(PathError {

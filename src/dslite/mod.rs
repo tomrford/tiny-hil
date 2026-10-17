@@ -23,4 +23,4 @@ mod process;
 pub use connection::{Connection, Event, NO_ARGS, Reply};
 pub use debugger::{Core, Cores, Debugger, Version};
 pub use error::DsliteError;
-pub use process::{EXECUTABLE, Process, locate};
+pub use process::Process;

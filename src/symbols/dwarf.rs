@@ -13,7 +13,7 @@ use gimli::{
     UnitOffset, UnitType, constants as dw,
 };
 use object::read::elf::FileHeader;
-use object::{Object, ObjectSection};
+use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
 
 use super::types::{BitField, Encoding, Enumerator, Field, Qualifiers, Type, TypeId, TypeKind};
 use super::{Image, Scope, Section, SymbolsError, Variable, names};
@@ -120,8 +120,21 @@ pub(super) fn parse(data: &[u8]) -> Result<Image, SymbolsError> {
         unit_bits,
         variables,
         sections: sections(&file, unit_bits)?,
+        functions: functions(&file),
         types,
     })
+}
+
+/// Function names from the ELF symbol table.
+fn functions(file: &object::File<'_>) -> Vec<String> {
+    let mut names: Vec<String> = file
+        .symbols()
+        .filter(|symbol| symbol.kind() == SymbolKind::Text)
+        .filter_map(|symbol| symbol.name().ok().map(str::to_owned))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// Allocated, non-empty sections. ELF section addresses are in addressable

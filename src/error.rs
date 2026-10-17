@@ -18,7 +18,7 @@ pub struct Failure {
     /// a `set` was partly written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<PathError>,
-    /// The paths a partly written `set` did write.
+    /// The paths a failed `set` did write.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub written: Vec<String>,
 }
@@ -56,6 +56,9 @@ pub enum Kind {
     Target,
     /// DSLite stopped answering, or went away. The daemon exits.
     Lost,
+    /// The target halted by itself: the firmware hit a breakpoint, or
+    /// reset and did not boot. `restart` brings it back.
+    Halted,
     /// The daemon process or its socket.
     Daemon,
     /// A command reserved for later.
@@ -67,7 +70,7 @@ impl Kind {
     /// be carried out.
     pub fn exit_code(self) -> i32 {
         match self {
-            Self::Busy | Self::Target | Self::Lost | Self::Daemon => 2,
+            Self::Busy | Self::Target | Self::Lost | Self::Halted | Self::Daemon => 2,
             _ => 1,
         }
     }

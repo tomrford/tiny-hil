@@ -12,7 +12,6 @@ use usage_rs::{Args, Cli, Subcommands};
 use crate::config::{self, Overrides};
 use crate::daemon::{self, Request};
 use crate::error::{Failure, Kind};
-use crate::session;
 use crate::signals;
 
 /// Drive firmware on a C2000 target over its debug probe
@@ -57,6 +56,9 @@ struct Start {
     /// The target configuration, instead of [target] ccxml
     #[usage(long, value_name = "FILE")]
     ccxml: Option<PathBuf>,
+    /// The DSLite executable of a CCS 20 or later install
+    #[usage(long, env = "TINY_HIL_DSLITE", value_name = "FILE")]
+    dslite: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -121,10 +123,10 @@ async fn run(cli: TinyHil) -> Result<Json, Failure> {
             let overrides = Overrides {
                 program: start.program,
                 ccxml: start.ccxml,
+                dslite: start.dslite,
             };
             let settings = config::load(config, &overrides, &cwd()?)?;
             settings.check_files()?;
-            session::find_dslite()?;
             daemon::start(&settings)
         }
         Command::Stop => daemon::stop().await,
@@ -152,17 +154,12 @@ async fn status(config: Option<&std::path::Path>) -> Result<Json, Failure> {
         Ok(settings) => serde_json::to_value(settings).expect("settings serialise"),
         Err(failure) => json!({ "error": failure }),
     };
-    let dslite = match session::find_dslite() {
-        Ok(path) => json!(path),
-        Err(failure) => json!({ "error": failure }),
-    };
     let (runtime_dir, daemon) = match daemon::runtime_dir() {
         Ok(dir) => (json!(dir), daemon::status().await?),
         Err(failure) => (json!({ "error": failure }), Json::Null),
     };
     Ok(json!({
         "settings": settings,
-        "dslite": dslite,
         "runtime_dir": runtime_dir,
         "daemon": daemon,
     }))

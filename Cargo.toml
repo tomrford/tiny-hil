@@ -26,7 +26,8 @@ usage-rs = "7"
 tokio = { version = "=1.53.2", features = ["test-util"] }
 
 [lints.rust]
-unsafe_code = "forbid"
+# One audited call: daemon::keep_std_handles_from_children.
+unsafe_code = "deny"
 
 [lints.clippy]
 todo = "warn"

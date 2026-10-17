@@ -123,21 +123,39 @@ in [access-findings.md](access-findings.md). What shapes the design:
   time limit (it is then still busy, and runs commands in order) or goes
   away, and after 10 minutes without a request (configurable). It sets the
   target running on the way out if it is halted, as it does after a failed
-  start once the core is connected.
-- **DSLite is not bundled or redistributed.** It is found on `PATH`, then in
-  the newest default CCS 20+ install. Startup checks `scripting.versionInfo`.
+  start once the core is connected, then disconnects the core: DSLite
+  killed while connected can leave the probe failing the next connect
+  (error -261) for seconds, or until the probe is reset.
+- **DSLite is not bundled or redistributed.** `start --dslite`, or
+  `TINY_HIL_DSLITE` behind it, names the executable; nothing is searched.
+  Installs can be anywhere, `PATH` can hold an older DSLite without the
+  scripting API (UniFlash's), and a toolchain manager such as mise can set
+  the variable. Startup checks `scripting.versionInfo`.
 - **Start sequence (`start`):**
   1. Parse the `.out` and check the defaults against it, spawn DSLite,
      configure from the `.ccxml`, connect.
   2. Flash the image, every time.
   3. The restart loop, which `restart` repeats on its own: reset, then
      restart, so DSLite runs to `main` (`AutoRunToLabelOnRestart`, on by
-     default, label `AutoRunToLabelName`) and replies only once the core
-     halts there. C startup has run, so `.bss` zeroing and `.data`
-     initialisation cannot overwrite what is written next. This step has a
-     timeout (`boot_timeout`): firmware that never reaches `main` (a reset
-     loop, a failed boot check) would never reply. Then write the
-     configured defaults, and run.
+     default) and replies only once the core halts there. C startup has
+     run, so `.bss` zeroing and `.data` initialisation cannot overwrite
+     what is written next. Firmware that initialises its variables in
+     `main` would overwrite them too, so `run_to` names another function
+     to halt at (DSLite's `AutoRunToLabelName`), one called after the
+     firmware's own initialisation; `start` checks that the image has it.
+     This step has a timeout (`boot_timeout`): firmware that never reaches
+     it (a reset loop, a failed boot check) would never reply. Then write
+     the configured defaults, and run.
+- **Connecting resets the target.** The device's GEL script initialises
+  RAM and resets the CPU on connect (stop mode), so `start` cannot attach
+  to firmware already running; it flashes and boots it anyway.
+- **Halts:** the firmware can halt by itself (a breakpoint, or a reset that
+  ends in the boot ROM without a bootloader). After each `get` and `set`
+  the daemon asks DSLite whether the core is halted (answered from its own
+  state, under 2 ms). An idle DSLite can take seconds to notice a halt, but
+  the access just made shows it, and commands run in order. A halted core
+  fails the command as `halted`, as its values are stale; `restart` brings
+  it back.
 - **Signals:** names resolve to address and type from the executable's DWARF,
   using the real C names. Reads and writes are by address, coalesced,
   pipelined and decoded locally. Values are range-checked against their C
@@ -179,7 +197,8 @@ and keeps its own queue instead of handing requests straight to DSLite.
   is planned together and the request serving the oldest is sent, so
   accesses arriving together share requests without any added wait. Each
   value of a `set` is its own access, so values share requests but succeed
-  or fail on their own.
+  or fail on their own. A `set` submits its values by address, so its
+  requests go out in increasing address order.
   - Accesses are split into parts (long reads into capped pieces, writes
     into words), so one access can span several requests and one request
     can serve several accesses. A failed request fails only the accesses
@@ -216,10 +235,11 @@ and keeps its own queue instead of handing requests straight to DSLite.
 
 ```
 tiny-hil [--config FILE] <command>
-  start [--program FILE] [--ccxml FILE]   flash, then restart; fails if started
+  start [--program FILE] [--ccxml FILE] [--dslite FILE]
+                                          flash, then restart; fails if started
   stop                                    stop the daemon; the target runs on
-  restart                                 reset, run to main, defaults, run
-  status                                  config, DSLite and daemon state
+  restart                                 reset, run to run_to, defaults, run
+  status                                  config and daemon state
   get PATH... | get '["a", "b"]'          values by C path, in request order
   set '{"path": value, ...}'              write values, checked all or none
 ```
@@ -237,11 +257,21 @@ tiny-hil [--config FILE] <command>
   the others in `errors`. A value split across two requests (only in a
   `set` of more than 256 adjacent words) can land partly, and is reported
   as not written.
+- **`set` writes in increasing address order**, whatever order the object
+  lists its values in: the firmware's memory layout sets the order, not the
+  JSON. Firmware that guards data with a counter or ready flag (fill a
+  buffer, then bump a revision) should place the counter after the data,
+  at a higher address, and set both in one `set`. Writing in JSON order
+  instead would split requests that adjacent values now share. The
+  exception is a bitfield sharing its word with other fields: the word is
+  read and merged first, so it can be written after higher addresses.
 - **Exit codes:** 0 done, 1 a request that cannot be right (usage, config,
   unknown path, value out of range, no daemon, already started), 2 the target
-  or daemon failed. Kind `lost` means DSLite stopped answering or went away
-  and the daemon has exited; `start` again. Kind `busy` means the daemon is
-  starting or exiting; try again.
+  or daemon failed. Kind `halted` means the target halted by itself (see
+  Halts): the values read are stale, and `restart` brings it back. Kind
+  `lost` means DSLite stopped answering or went away and the daemon has
+  exited; `start` again. Kind `busy` means the daemon is starting or
+  exiting; try again.
 - **Reserved:** `tiny-hil skill`, for an agent guide later.
 
 ```toml
@@ -251,6 +281,7 @@ tiny-hil [--config FILE] <command>
 program = "build/debug/app.out"
 ccxml = "targetConfigs/F280049C.ccxml"
 # core = "Texas Instruments XDS110 USB Debug Probe_0/C28xx_CPU1"
+# run_to = "main"       # the function a restart halts at to write the defaults
 # boot_timeout = "5s"
 
 [daemon]

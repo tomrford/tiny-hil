@@ -33,6 +33,8 @@ pub struct Image {
     pub variables: Vec<Variable>,
     /// The sections the image places in target memory, sorted by address.
     pub sections: Vec<Section>,
+    /// The names of its functions, from the ELF symbol table, sorted.
+    pub functions: Vec<String>,
     types: Vec<Type>,
 }
 
@@ -300,6 +302,7 @@ mod tests {
             unit_bits: 16,
             variables,
             sections: Vec::new(),
+            functions: Vec::new(),
             types,
         }
     }

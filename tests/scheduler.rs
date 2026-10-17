@@ -331,6 +331,33 @@ async fn the_values_of_a_set_share_requests() {
     assert_eq!(probe.log(), [("write", first.address, 3)]);
 }
 
+/// Firmware can guard data with a counter or flag placed after it.
+#[tokio::test(start_paused = true)]
+async fn a_set_writes_in_increasing_address_order() {
+    let image = Image::open("testdata/fixture.out").unwrap();
+    let mut paths = [
+        "g_started",
+        "g_toggle",
+        "g_block.count",
+        "g_table[3]",
+        "g_table[0]",
+    ]
+    .map(|path| (image.resolve(path).unwrap().address, path));
+    paths.sort_unstable_by(|a, b| b.cmp(a));
+    let probe = Probe::default();
+    let signals = Signals::new(image, start(&probe));
+    let values: serde_json::Map<String, serde_json::Value> = paths
+        .iter()
+        .map(|(_, path)| (path.to_string(), 1.into()))
+        .collect();
+    let writes = encode(signals.image(), &values).unwrap();
+    signals.set(writes).await.unwrap();
+
+    let addresses: Vec<u64> = probe.log().iter().map(|&(_, address, _)| address).collect();
+    assert!(addresses.len() > 1, "{addresses:x?}");
+    assert!(addresses.is_sorted(), "{addresses:x?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_scheduler_stops_with_its_last_handle() {
     let image = Image::open("testdata/fixture.out").unwrap();
