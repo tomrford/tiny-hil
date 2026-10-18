@@ -8,10 +8,9 @@ plant models. Simulation is not needed for the alpha.
 
 ## Expressions: Rhai
 
-`wait` needs a condition language in the alpha, and a later simulation
-would most naturally reuse it. Candidates, from crates.io on 2026-10-16,
-measured in a scratch crate (x64 Linux, release; an empty binary is
-0.45 MB):
+`wait` needs a condition language, and simulation would most naturally
+reuse it. Candidates, from crates.io on 2026-10-16, measured in a scratch
+crate (x64 Linux, release; an empty binary is 0.45 MB):
 
 | Crate | Licence | Added deps | Binary | Release build | Per eval | Fit |
 | --- | --- | --- | --- | --- | --- | --- |

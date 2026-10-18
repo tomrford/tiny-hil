@@ -26,7 +26,11 @@ help them discover symbol names or types.
 
 ## Working here
 
-- Design and decisions: `docs/design.md`; hardware results in `docs/`; open
-  points in `TODO.md`.
+- Why things are built as they are: `docs/design.md`. What users see:
+  `README.md`. How the code works: the module docs (`//!`) in `src/`.
+  Hardware results in `docs/`; open points in `TODO.md`.
+- Keep docs to reasons and user-facing behaviour, and describe mechanics in
+  module docs next to the code, so the two cannot drift apart. Delete
+  finished items from `TODO.md` rather than ticking them.
 - Before committing: `cargo test`, `cargo clippy -- -D warnings`,
   `cargo fmt --check`.

@@ -7,9 +7,8 @@ variables over JTAG while it runs.
 
 Status: alpha. The CLI and daemon have run against real firmware on a
 board under Windows, where start, restart, defaults, get, set and the idle
-exit all work; macOS and Linux hosts are not yet checked. The design is in
-[docs/design.md](docs/design.md), symbol resolution results in
-[docs/symbols-findings.md](docs/symbols-findings.md), and open points in
+exit all work; macOS and Linux hosts are not yet checked. Why it is built
+this way is in [docs/design.md](docs/design.md), and open points are in
 [TODO.md](TODO.md).
 
 ## Requirements
@@ -43,13 +42,119 @@ tiny-hil restart                     # reboot the same image and rewrite default
 tiny-hil stop
 ```
 
-Every command prints JSON. `tiny-hil.toml` holds the program, the `.ccxml`
-and the defaults; see the CLI section of [docs/design.md](docs/design.md).
+```
+tiny-hil [--config FILE] <command>
+  start [--program FILE] [--ccxml FILE] [--dslite FILE]
+                                          stop a running daemon, flash, restart
+  stop                                    stop the daemon; the target runs on
+  restart                                 reset, run to run_to, defaults, run
+  status                                  config and daemon state
+  get PATH... | get '["a", "b"]'          values by C path, in request order
+  set '{"path": value, ...}'              write values
+```
 
-`restart` never reflashes: it resets the image that `start` flashed. After
-rebuilding the firmware, run `start` again: it stops the running daemon,
-then flashes the new image. The daemon stops by itself after 30 minutes
-without a command (`[daemon] idle_timeout`), leaving the target running.
+`start` stays attached while it flashes and boots, printing progress on
+stderr, then leaves a daemon running that owns the probe. `restart` never
+reflashes: it resets the image that `start` flashed. After rebuilding the
+firmware, run `start` again: it stops the running daemon, then flashes the
+new image. The daemon stops by itself after 30 minutes without a command
+(`[daemon] idle_timeout`), leaving the target running. It also stops after
+a failed `restart`, which can leave the target halted; run `start` again.
+It keeps its lock, port file and log in `~/.cache/tiny-hil`
+(`%TEMP%\tiny-hil` on Windows, or `TINY_HIL_RUNTIME_DIR`). Its localhost
+port, like DSLite's own, is open to every local user.
+
+### Paths
+
+Variables are named as in C: `g_block.cal[2].gain`. File statics are
+`file.c::name` (`motor/control.c::state` if two files share a base name),
+and function statics `function::name` (prefixed with the file if static
+functions in two files share a name, and using the compiler's linkage name,
+`tick::calls$2`, for same-named statics in one function). Any form that
+matches exactly one variable works, by name or linkage name. An unqualified
+name prefers a global, then a unique static; one that is still ambiguous
+fails with the qualified candidates listed. Stack locals have no fixed address and cannot be named, and
+neither can CLA locals, which share an overlaid scratchpad.
+
+### Output
+
+Every command prints one JSON document on stdout, errors included
+(`{"error": {"kind", "message", "errors"}}`); only `--help` and
+`--version` print text. `get` returns an object of
+path to value in the order asked, with structs and arrays expanded into
+their scalar members, and `set` takes the same shape. Enums read and write
+by enumerator name or number, floats JSON cannot hold read as `"NaN"` or
+`"inf"`, and a string can carry a number as `"0x8000"`.
+
+Exit codes: 0 done, 1 a request that cannot be right (usage, config,
+unknown path, value out of range, no daemon), 2 the target or daemon
+failed. Error kinds worth branching on:
+
+- `halted`: the firmware halted by itself (a breakpoint, or a reset that
+  did not boot). Values are stale; `restart` brings it back.
+- `lost`: DSLite stopped answering or went away, and the daemon has
+  exited. Run `start` again.
+- `busy`: the daemon is starting or exiting. Try again.
+
+### Writing values
+
+`set` checks every value against its path and C type first, and writes
+nothing unless all fit. Writes cannot be undone while the target runs, so
+after that each value is written on its own: a failure lists the paths it
+wrote in `written` and the others in `errors`. A value split across two
+requests (only in a `set` of more than 256 adjacent words) can land
+partly, and is reported as not written.
+
+Values are written in increasing address order, whatever order the JSON
+lists them in. Firmware that guards data with a counter or ready flag
+(fill a buffer, then bump a revision) should place the counter after the
+data and set both in one `set`. The exception is a bitfield: its word is
+read and merged first, so it can be written after higher addresses. A
+firmware write to that word in between is lost.
+
+Reads and writes happen while the target runs, a word at a time, so a
+multi-word value can tear if the firmware updates it mid-read. Firmware
+that needs consistent values provides them in its debug build, for
+example with a sequence counter.
+
+### tiny-hil.toml
+
+Found in the working directory or a parent, or named with `--config`.
+Paths are relative to the file.
+
+```toml
+[target]
+program = "build/debug/app.out"
+ccxml = "targetConfigs/F280049C.ccxml"
+# core = "C28xx_CPU1"   # default: the first C28x core
+# run_to = "main"       # the function a restart halts at to write the defaults
+# boot_timeout = "5s"
+
+[daemon]
+# idle_timeout = "30m"
+
+[defaults]
+# Written after every boot, before the target runs. The same shape as `set`.
+"g_mode" = "RUN"
+"g_block.cal[2].gain" = 1.5
+```
+
+If the firmware initialises its variables in `main`, the defaults written
+there are overwritten; set `run_to` to a function called after the
+firmware's own initialisation.
+
+## Preparing a firmware project
+
+1. Build with DWARF 4 (`--symdebug:dwarf --symdebug:dwarf_version=4`).
+2. Provide a `.ccxml` for the board's probe. Raising TCLK (e.g. 14 MHz)
+   helps throughput.
+3. Add a debug build variant that remaps pins to the board, disables or
+   satisfies bootloader and NVM checks, and compiles out the peripheral
+   reads and writes that would overwrite injected values, with enable
+   flags for tasks as needed. tiny-hil never halts the CPU, so a value the
+   firmware rewrites every cycle lasts only until the next one.
+4. Group the signals a test drives into one or two structs: neighbouring
+   variables cost one probe request, scattered ones one each.
 
 ## Development
 
@@ -64,12 +169,10 @@ CI builds and lints on Linux and Windows; tests run locally.
 The fixture in `testdata` is rebuilt with `build.sh`, which needs TI's
 C2000 compiler on `PATH`.
 
-### Hardware
-
-Access cost, concurrency and consistency on hardware are measured in
-[docs/access-findings.md](docs/access-findings.md). Hardware checks are
-written for a question, run, and deleted; only their results stay, in
-`docs/`.
+Hardware measurements are in [docs/access-findings.md](docs/access-findings.md)
+(probe access) and [docs/symbols-findings.md](docs/symbols-findings.md)
+(DWARF symbols). Hardware checks are written for a question, run, and
+deleted; only their results stay, in `docs/`.
 
 ## Disclaimer
 
