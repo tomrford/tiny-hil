@@ -1,12 +1,13 @@
 //! The daemon: one process per user that owns DSLite and the target, and
 //! the CLI's client for it.
 //!
-//! `tiny-hil start` spawns the same binary as `tiny-hil __daemon`, detached,
-//! with the resolved [`Settings`]. The daemon takes a lock in the runtime
-//! directory and brings the target up, printing a JSON line on stdout for
-//! each step, which `start` passes on to its stderr. Only then does it
-//! listen on a localhost TCP port, write the port beside the lock, and
-//! print a last line, its status or why it failed, which `start` waits for.
+//! `tiny-hil start` stops the running daemon, if there is one, then spawns
+//! the same binary as `tiny-hil __daemon`, detached, with the resolved
+//! [`Settings`]. The daemon takes a lock in the runtime directory and
+//! brings the target up, printing a JSON line on stdout for each step,
+//! which `start` passes on to its stderr. Only then does it listen on a
+//! localhost TCP port, write the port beside the lock, and print a last
+//! line, its status or why it failed, which `start` waits for.
 //! A daemon whose `start` went away keeps going.
 //!
 //! While a daemon holds the lock but is not serving, starting up or
@@ -16,9 +17,10 @@
 //! request line and one JSON reply line, so no two commands ever overlap.
 //! Like DSLite's own websocket, the port is open to every local user.
 //!
-//! It exits on `stop`, after its idle timeout, after a failed `restart`, and
-//! when DSLite stops answering in time ([`Kind::Lost`]) or goes away. On the
-//! way out it sets the target running if it is halted.
+//! It exits on `stop` (which a new `start` sends), after its idle timeout,
+//! after a failed `restart`, and when DSLite stops answering in time
+//! ([`Kind::Lost`]) or goes away. On the way out it sets the target running
+//! if it is halted.
 
 use std::fs::File;
 use std::io::{self, BufRead as _, Write as _};
@@ -172,12 +174,18 @@ pub async fn call_started(request: &Request) -> Result<Json, Failure> {
 
 /// Stops the daemon, if there is one, and waits until it has exited.
 pub async fn stop() -> Result<Json, Failure> {
-    if call(&Request::Stop).await?.is_none() {
-        return Ok(json!({ "stopped": false }));
+    let stopped = stop_in(&runtime_dir()?).await?;
+    Ok(json!({ "stopped": stopped }))
+}
+
+/// Stops the daemon in `dir`, if there is one, and waits until it has
+/// exited. Returns whether there was one.
+async fn stop_in(dir: &Path) -> Result<bool, Failure> {
+    if call_in(dir, &Request::Stop).await?.is_none() {
+        return Ok(false);
     }
-    let dir = runtime_dir()?;
     let deadline = Instant::now() + EXIT_TIMEOUT;
-    while locked(&dir) {
+    while locked(dir) {
         if Instant::now() >= deadline {
             return Err(Failure::new(
                 Kind::Daemon,
@@ -186,7 +194,7 @@ pub async fn stop() -> Result<Json, Failure> {
         }
         sleep(Duration::from_millis(20)).await;
     }
-    Ok(json!({ "stopped": true }))
+    Ok(true)
 }
 
 /// The daemon's part of `status`: its own status, `null` when there is no
@@ -247,12 +255,14 @@ fn daemon_error(doing: &str, err: &io::Error) -> Failure {
     Failure::new(Kind::Daemon, format!("{doing}: {err}"))
 }
 
-/// Spawns a daemon for `settings` and waits until it has brought the target
-/// up, printing each step on stderr. Returns the daemon's status.
-pub fn start(settings: &Settings) -> Result<Json, Failure> {
+/// Stops the running daemon, if there is one, then spawns a daemon for
+/// `settings` and waits until it has flashed the image and brought the
+/// target up, printing each step on stderr. Returns the daemon's status.
+pub async fn start(settings: &Settings) -> Result<Json, Failure> {
     let dir = runtime_dir()?;
     if locked(&dir) {
-        return Err(already_started());
+        eprintln!("stopping the running daemon");
+        stop_in(&dir).await?;
     }
     let mut child = spawn(settings, &dir)?;
     let mut stdout = io::BufReader::new(child.stdout.take().expect("stdout is piped"));
@@ -273,7 +283,7 @@ pub fn start(settings: &Settings) -> Result<Json, Failure> {
 fn already_started() -> Failure {
     Failure::new(
         Kind::AlreadyStarted,
-        "tiny-hil is already started: run `tiny-hil restart`, or `tiny-hil stop` first",
+        "another `tiny-hil start` took over first: see `tiny-hil status`",
     )
 }
 
@@ -411,8 +421,8 @@ async fn bring_up(settings: Settings) -> Result<(Session, TcpListener, PathBuf, 
         .write(true)
         .open(lock_file(&dir))
         .map_err(|err| daemon_error("opening the lock file", &err))?;
-    // `stop` returns once a daemon has released the lock, so a daemon that
-    // finds it held lost a race with another `start`.
+    // `start` stops a running daemon and waits for it to release the lock,
+    // so a daemon that finds it held lost a race with another `start`.
     if lock.try_lock().is_err() {
         return Err(already_started());
     }
@@ -563,6 +573,39 @@ mod tests {
         assert_eq!(failure.kind, Kind::Busy);
         drop(lock);
         assert_eq!(call_in(&dir, &Request::Stop).await, Ok(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stopping_waits_for_the_daemon_to_let_go() {
+        let dir = std::env::temp_dir().join(format!("tiny-hil-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(stop_in(&dir).await, Ok(false));
+        // A daemon that answers `stop`, then releases the lock as it exits.
+        let lock = File::create(lock_file(&dir)).unwrap();
+        lock.try_lock().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(port_file(&dir), port.to_string()).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (receiver, mut sender) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(receiver).read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<Request>(&line).unwrap(),
+                Request::Stop
+            );
+            sender
+                .write_all(b"{\"ok\":{\"stopped\":true}}\n")
+                .await
+                .unwrap();
+            sleep(Duration::from_millis(100)).await;
+            drop(lock);
+        });
+        assert_eq!(stop_in(&dir).await, Ok(true));
+        assert!(!locked(&dir));
+        daemon.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

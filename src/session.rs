@@ -61,18 +61,7 @@ impl Session {
     /// if it is halted, as the daemon does on its way out.
     pub async fn start(settings: Settings, progress: &dyn Fn(&str)) -> Result<Self, Failure> {
         settings.check_files()?;
-        let image = Image::open(&settings.program)?;
-        if image.functions.binary_search(&settings.run_to).is_err() {
-            return Err(Failure::new(
-                Kind::Config,
-                format!(
-                    "run_to: {} has no function {}",
-                    settings.program.display(),
-                    settings.run_to
-                ),
-            ));
-        }
-        let defaults = signals::encode(&image, &settings.defaults)?;
+        let (image, defaults) = check_image(&settings)?;
         let dslite = settings.dslite.clone().expect("check_files found DSLite");
         let stamp = stamp(&settings.program);
 
@@ -320,6 +309,24 @@ impl Session {
             "rebuilt": stamp(&self.settings.program) != self.stamp,
         }))
     }
+}
+
+/// Reads the program and checks `run_to` and the defaults against it,
+/// everything about the image that can fail before the probe is touched.
+pub fn check_image(settings: &Settings) -> Result<(Image, Vec<(String, Write)>), Failure> {
+    let image = Image::open(&settings.program)?;
+    if image.functions.binary_search(&settings.run_to).is_err() {
+        return Err(Failure::new(
+            Kind::Config,
+            format!(
+                "run_to: {} has no function {}",
+                settings.program.display(),
+                settings.run_to
+            ),
+        ));
+    }
+    let defaults = signals::encode(&image, &settings.defaults)?;
+    Ok((image, defaults))
 }
 
 /// What DSLite last said about the core.

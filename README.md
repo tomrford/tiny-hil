@@ -36,7 +36,7 @@ adds to `PATH`.
 ## Usage
 
 ```sh
-tiny-hil start                       # flash, reset, run to main, defaults, run
+tiny-hil start                       # (re)flash, reset, run to main, defaults, run
 tiny-hil get g_count g_block.cal     # {"g_count": 7, "g_block.cal[0].gain": 1.5, ...}
 tiny-hil set '{"g_mode": "RUN", "g_gain": 1.5}'
 tiny-hil restart                     # reboot the same image and rewrite defaults
@@ -47,9 +47,9 @@ Every command prints JSON. `tiny-hil.toml` holds the program, the `.ccxml`
 and the defaults; see the CLI section of [docs/design.md](docs/design.md).
 
 `restart` never reflashes: it resets the image that `start` flashed. After
-rebuilding the firmware, run `stop`, then `start`. The daemon stops by
-itself after 30 minutes without a command (`[daemon] idle_timeout`),
-leaving the target running.
+rebuilding the firmware, run `start` again: it stops the running daemon,
+then flashes the new image. The daemon stops by itself after 30 minutes
+without a command (`[daemon] idle_timeout`), leaving the target running.
 
 ## Development
 

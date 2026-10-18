@@ -40,7 +40,7 @@ pub enum Kind {
     Config,
     /// A command that needs the daemon, with none running.
     NotStarted,
-    /// `start` with a daemon already serving other files.
+    /// Another `start` took the daemon first.
     AlreadyStarted,
     /// The daemon is starting or exiting, and takes no commands yet.
     Busy,

@@ -35,10 +35,11 @@ real; only the inputs the user chooses to override change.
   that prints JSON for every command. A blocking `wait` for conditions comes
   with simulation.
 - **One image per daemon.** The `.out` and `.ccxml` given to `start` are
-  fixed until `stop`, so every name means the same variable for the daemon's
-  lifetime and resolved locations never go stale. `restart` reboots that
-  same image; a rebuilt image or another target means `stop`, then `start`.
-  Nothing halts, resumes or reloads the target in between.
+  fixed for the daemon's life, so every name means the same variable and
+  resolved locations never go stale. `restart` is soft: it reboots that
+  same image. `start` is hard: it stops a running daemon and starts a new
+  one, so a rebuilt image or another target means `start` again. Nothing
+  halts, resumes or reloads the target in between.
 - **Self-contained per project.** Everything is configured by an optional
   `tiny-hil.toml` in the project. There is no user-level config.
 
@@ -104,8 +105,9 @@ in [access-findings.md](access-findings.md). What shapes the design:
 
 ## Shape of the tool
 
-- **One Rust binary:** a CLI that also runs as the daemon. `start` spawns
-  the daemon, prints each step it reports on stderr (flashing progress
+- **One Rust binary:** a CLI that also runs as the daemon. `start` stops
+  the running daemon, if there is one (waiting for it to exit), spawns a
+  new daemon, prints each step it reports on stderr (flashing progress
   included), and waits for its last line: its status once the target is
   up, or why it failed. Only then does the daemon listen on localhost TCP,
   one JSON request and one JSON reply per connection. Like DSLite's own
@@ -119,21 +121,24 @@ in [access-findings.md](access-findings.md). What shapes the design:
   It holds a lock file in `~/.cache/tiny-hil` (`%TEMP%\tiny-hil` on Windows,
   or `TINY_HIL_RUNTIME_DIR`), and writes its port and log beside it. The OS
   releases the lock when the daemon exits, so there is no stale lock.
-- **Exits:** on `stop`, after a failed `restart`, when DSLite runs past a
-  time limit (it is then still busy, and runs commands in order) or goes
-  away, and after 30 minutes without a request (configurable). It sets the
-  target running on the way out if it is halted, as it does after a failed
-  start once the core is connected, then disconnects the core: DSLite
-  killed while connected can leave the probe failing the next connect
-  (error -261) for seconds, or until the probe is reset.
+- **Exits:** on `stop` (which a new `start` sends), after a failed
+  `restart`, when DSLite runs past a time limit (it is then still busy,
+  and runs commands in order) or goes away, and after 30 minutes without
+  a request (configurable). It sets the target running on the way out if
+  it is halted, as it does after a failed start once the core is
+  connected, then disconnects the core: DSLite killed while connected can
+  leave the probe failing the next connect (error -261) for seconds, or
+  until the probe is reset.
 - **DSLite is not bundled or redistributed.** `start --dslite`, or
   `TINY_HIL_DSLITE` behind it, names the executable; nothing is searched.
   Installs can be anywhere, `PATH` can hold an older DSLite without the
   scripting API (UniFlash's), and a toolchain manager such as mise can set
   the variable. Startup checks `scripting.versionInfo`.
 - **Start sequence (`start`):**
-  1. Parse the `.out` and check the defaults against it, spawn DSLite,
-     configure from the `.ccxml`, connect.
+  1. Parse the `.out` and check `run_to` and the defaults against it,
+     before a running daemon is stopped or a new one spawned, so a bad
+     image fails the same way whether or not one is running. Then stop a
+     running daemon, spawn DSLite, configure from the `.ccxml`, connect.
   2. Flash the image, every time.
   3. The restart loop, which `restart` repeats on its own: reset, then
      restart, so DSLite runs to `main` (`AutoRunToLabelOnRestart`, on by
@@ -236,7 +241,7 @@ and keeps its own queue instead of handing requests straight to DSLite.
 ```
 tiny-hil [--config FILE] <command>
   start [--program FILE] [--ccxml FILE] [--dslite FILE]
-                                          flash, then restart; fails if started
+                                          stop a running daemon, flash, restart
   stop                                    stop the daemon; the target runs on
   restart                                 reset, run to run_to, defaults, run
   status                                  config and daemon state
@@ -266,8 +271,8 @@ tiny-hil [--config FILE] <command>
   exception is a bitfield sharing its word with other fields: the word is
   read and merged first, so it can be written after higher addresses.
 - **Exit codes:** 0 done, 1 a request that cannot be right (usage, config,
-  unknown path, value out of range, no daemon, already started), 2 the target
-  or daemon failed. Kind `halted` means the target halted by itself (see
+  unknown path, value out of range, no daemon), 2 the target or daemon
+  failed. Kind `halted` means the target halted by itself (see
   Halts): the values read are stale, and `restart` brings it back. Kind
   `lost` means DSLite stopped answering or went away and the daemon has
   exited; `start` again. Kind `busy` means the daemon is starting or

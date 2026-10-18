@@ -12,7 +12,7 @@ use usage_rs::{Args, Cli, Subcommands};
 use crate::config::{self, Overrides};
 use crate::daemon::{self, Request};
 use crate::error::{Failure, Kind};
-use crate::signals;
+use crate::{session, signals};
 
 /// Drive firmware on a C2000 target over its debug probe
 #[derive(Debug, Cli)]
@@ -28,7 +28,7 @@ pub struct TinyHil {
 
 #[derive(Debug, Subcommands)]
 enum Command {
-    /// Start the daemon: flash the image, reset, run to main, write the defaults, run
+    /// Start the daemon, stopping a running one: flash the image, reset, run to main, write the defaults, run
     Start(Start),
     /// Stop the daemon, leaving the target running
     Stop,
@@ -126,8 +126,11 @@ async fn run(cli: TinyHil) -> Result<Json, Failure> {
                 dslite: start.dslite,
             };
             let settings = config::load(config, &overrides, &cwd()?)?;
+            // Everything that can fail without the probe fails here, before
+            // a running daemon is stopped or a new one spawned.
             settings.check_files()?;
-            daemon::start(&settings)
+            session::check_image(&settings)?;
+            daemon::start(&settings).await
         }
         Command::Stop => daemon::stop().await,
         Command::Restart => daemon::call_started(&Request::Restart).await,
