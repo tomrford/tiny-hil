@@ -79,6 +79,21 @@ Rough working list for early development.
 - [ ] DSLite gone between commands: the daemon exits at once, so the next
       command reports `not_started` with the reason only in the log. Leave
       the last exit reason beside the lock for `status` and `not_started`.
+- [ ] Daemon killed hard (SIGKILL, Task Manager, or a harness killing
+      `start`'s process tree mid-flash): DSLite is only killed when the
+      daemon drops it, so it is left running with the core connected and
+      the next `start` cannot connect. Options: catch SIGTERM and SIGHUP
+      on Unix to run the normal exit (tokio's `signal` feature is already
+      enabled), record DSLite's pid beside the lock so `start` can kill a
+      leftover one, or a Windows job object that kills it on close.
+- [ ] `set` on a `const`-qualified variable is not refused up front; in
+      flash it presumably fails at DSLite as `target` (exit 2) rather than
+      `value` (exit 1). `Qualifiers::is_const` is already parsed.
+- [ ] The version is written twice, in `Cargo.toml` and in `cli.rs`
+      (`version = "0.1.0"`).
+- [ ] `status` does not report the daemon's version, so a CLI rebuilt
+      while an older daemon runs gets "unreadable request" after a
+      protocol change, with nothing saying why.
 - [ ] Poll the target's state in the daemon (with simulation, which needs
       to know when the target halts anyway), and have `get` and `set` read
       the polled state instead of asking `isHalted` after each access.
