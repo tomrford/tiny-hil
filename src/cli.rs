@@ -43,9 +43,9 @@ enum Command {
     /// Reserved for a later agent guide
     #[usage(hide)]
     Skill,
-    /// Run the daemon (started by `start`)
+    /// Run the daemon (started by `start`, reads settings JSON from stdin)
     #[usage(name = "__daemon", hide)]
-    Daemon(DaemonArgs),
+    Daemon,
 }
 
 #[derive(Debug, Args)]
@@ -75,12 +75,6 @@ struct Set {
     values: String,
 }
 
-#[derive(Debug, Args)]
-struct DaemonArgs {
-    /// The resolved settings, as JSON
-    settings: String,
-}
-
 /// Runs the CLI and returns the process exit code.
 pub fn main() -> i32 {
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -98,8 +92,8 @@ pub fn main() -> i32 {
         .enable_all()
         .build()
         .expect("a tokio runtime");
-    if let Command::Daemon(args) = cli.command {
-        return runtime.block_on(run_daemon(&args.settings));
+    if let Command::Daemon = cli.command {
+        return runtime.block_on(run_daemon());
     }
     match runtime.block_on(run(cli)) {
         Ok(json) => {
@@ -147,7 +141,7 @@ async fn run(cli: TinyHil) -> Result<Json, Failure> {
             Kind::Unavailable,
             "`tiny-hil skill` is reserved for a later release",
         )),
-        Command::Daemon(_) => unreachable!("handled before the runtime starts"),
+        Command::Daemon => unreachable!("handled before the runtime starts"),
     }
 }
 
@@ -173,8 +167,8 @@ async fn status(config: Option<&std::path::Path>) -> Result<Json, Failure> {
     }))
 }
 
-async fn run_daemon(settings: &str) -> i32 {
-    let settings = match serde_json::from_str(settings) {
+async fn run_daemon() -> i32 {
+    let settings = match serde_json::from_reader(std::io::stdin().lock()) {
         Ok(settings) => settings,
         Err(err) => {
             eprintln!("unreadable settings: {err}");

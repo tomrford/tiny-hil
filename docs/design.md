@@ -61,8 +61,10 @@ real; only the inputs the user chooses to override change.
   manager such as mise can set the variable.
 - **A daemon owns the probe.** One per user, holding DSLite, the connected
   core and the parsed image, so commands return in milliseconds instead of
-  paying about 2.5 s to spawn, configure and connect. It runs one command
-  at a time, so a `get` never lands in the middle of a `restart`. Every
+  paying about 2.5 s to spawn, configure and connect. Read and write
+  commands run concurrently through the scheduler, while `restart` and
+  `stop` take exclusive access so a `get` never lands in the middle of a
+  `restart`. Every
   DSLite command has a time limit; past it DSLite is still busy and runs
   commands in order, so the daemon exits rather than queue behind it.
 - **Always flash.** Connecting runs the device's GEL script, which resets

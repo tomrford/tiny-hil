@@ -2,38 +2,44 @@
 //! the CLI's client for it.
 //!
 //! `tiny-hil start` stops the running daemon, if there is one, then spawns
-//! the same binary as `tiny-hil __daemon`, detached, with the resolved
-//! [`Settings`]. The daemon takes a lock in the runtime directory and
-//! brings the target up, printing a JSON line on stdout for each step,
-//! which `start` passes on to its stderr. Only then does it listen on a
-//! localhost TCP port, write the port beside the lock, and print a last
-//! line, its status or why it failed, which `start` waits for.
+//! the same binary as `tiny-hil __daemon`, detached, passing the resolved
+//! [`Settings`] JSON on stdin. The daemon takes a lock in the runtime
+//! directory and brings the target up, printing a JSON line on stdout for
+//! each step, which `start` passes on to its stderr. Only then does it
+//! listen on a localhost TCP port, write the port beside the lock, and
+//! print a last line, its status or why it failed, which `start` waits for.
 //! A daemon whose `start` went away keeps going.
 //!
 //! While a daemon holds the lock but is not serving, starting up or
 //! exiting, every command fails with [`Kind::Busy`].
 //!
-//! The daemon serves one connection at a time, each carrying one JSON
-//! request line and one JSON reply line, so no two commands ever overlap.
-//! Like DSLite's own websocket, the port is open to every local user.
+//! Connections carry one JSON request line and one JSON reply line, and are
+//! served concurrently: `status`, `get` and `set` share access to the
+//! session and scheduler, while `restart` and `stop` take an exclusive
+//! lifecycle lock so no request overlaps a reset or shutdown. Like DSLite's
+//! own websocket, the port is open to every local user.
 //!
-//! It exits on `stop` (which a new `start` sends), after its idle timeout,
-//! after a failed `restart`, and when DSLite stops answering in time
-//! ([`Kind::Lost`]) or goes away. On the way out it sets the target running
-//! if it is halted.
+//! It exits on `stop` (which a new `start` sends), after its idle timeout
+//! with no active requests, after a failed `restart`, and when DSLite stops
+//! answering in time ([`Kind::Lost`]) or goes away. On the way out it sets
+//! the target running if it is halted.
 
 use std::fs::File;
+use std::future::Future;
 use std::io::{self, BufRead as _, Write as _};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::sync::{RwLock, watch};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::config::Settings;
 use crate::error::{Failure, Kind};
@@ -48,8 +54,15 @@ pub const DAEMON_COMMAND: &str = "__daemon";
 /// How long `stop` waits for the daemon to exit after it replied.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long the daemon waits for a connection's request line.
-const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the daemon waits to read a request line or write a reply.
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum queued connections drained with `busy` when shutting down.
+const MAX_SHUTDOWN_DRAIN: usize = 64;
+
+/// Brief drain after replying `busy` to a client that may still be writing,
+/// preventing a TCP RST from discarding the reply in flight.
+const LINGER_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// One CLI command, as sent to the daemon.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -219,16 +232,21 @@ async fn exchange(stream: TcpStream, request: &Request, dir: &Path) -> Result<Js
     let mut line = serde_json::to_string(request).expect("requests serialise");
     line.push('\n');
     let (receiver, mut sender) = stream.into_split();
-    sender
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|err| daemon_error("sending to the daemon", &err))?;
+    // If the daemon already sent `busy` and shut down while we were writing a
+    // large request, still read the reply before surfacing the write error.
+    let write_err = sender.write_all(line.as_bytes()).await.err();
     let mut reply = String::new();
-    BufReader::new(receiver)
-        .read_line(&mut reply)
-        .await
-        .map_err(|err| daemon_error("reading the daemon's reply", &err))?;
-    parse_reply(&reply, dir)
+    match BufReader::new(receiver).read_line(&mut reply).await {
+        Ok(1..) => parse_reply(&reply, dir),
+        Ok(0) => match write_err {
+            Some(err) => Err(daemon_error("sending to the daemon", &err)),
+            None => parse_reply(&reply, dir),
+        },
+        Err(err) => match write_err {
+            Some(write_err) => Err(daemon_error("sending to the daemon", &write_err)),
+            None => Err(daemon_error("reading the daemon's reply", &err)),
+        },
+    }
 }
 
 fn parse_reply(line: &str, dir: &Path) -> Result<Json, Failure> {
@@ -297,12 +315,12 @@ fn spawn(settings: &Settings, dir: &Path) -> Result<Child, Failure> {
         .append(true)
         .open(log_file(dir))
         .map_err(|err| failed("opening the daemon log", err))?;
+    let payload = serde_json::to_vec(settings).expect("settings serialise");
     let exe = std::env::current_exe().map_err(|err| failed("finding tiny-hil", err))?;
     let mut command = std::process::Command::new(exe);
     command
         .arg(DAEMON_COMMAND)
-        .arg(serde_json::to_string(settings).expect("settings serialise"))
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(log);
     // Out of the terminal's process group, so Ctrl-C there leaves it be.
@@ -319,9 +337,17 @@ fn spawn(settings: &Settings, dir: &Path) -> Result<Child, Failure> {
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
         keep_std_handles_from_children();
     }
-    command
+    let mut child = command
         .spawn()
-        .map_err(|err| failed("starting the daemon", err))
+        .map_err(|err| failed("starting the daemon", err))?;
+    // Hand settings over stdin rather than argv (which Windows caps at 32 KB),
+    // then close the pipe so the daemon sees EOF.
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    stdin
+        .write_all(&payload)
+        .map_err(|err| failed("passing settings to the daemon", err))?;
+    drop(stdin);
+    Ok(child)
 }
 
 /// Stops the daemon from inheriting the standard handles of `start`.
@@ -368,6 +394,48 @@ fn keep_std_handles_from_children() {
     }
 }
 
+/// The target session as the daemon's serving loop drives it.
+trait Target: Send + Sync + 'static {
+    fn status(&self) -> impl Future<Output = Result<Json, Failure>> + Send;
+    fn restart(&self) -> impl Future<Output = Result<(), Failure>> + Send;
+    fn get(
+        &self,
+        paths: &[String],
+    ) -> impl Future<Output = Result<Map<String, Json>, Failure>> + Send;
+    fn set(&self, values: &Map<String, Json>) -> impl Future<Output = Result<(), Failure>> + Send;
+    fn is_closed(&self) -> bool;
+    fn closed(&self) -> impl Future<Output = String> + Send;
+}
+
+impl Target for Session {
+    fn status(&self) -> impl Future<Output = Result<Json, Failure>> + Send {
+        Session::status(self)
+    }
+
+    fn restart(&self) -> impl Future<Output = Result<(), Failure>> + Send {
+        Session::restart(self)
+    }
+
+    fn get(
+        &self,
+        paths: &[String],
+    ) -> impl Future<Output = Result<Map<String, Json>, Failure>> + Send {
+        Session::get(self, paths)
+    }
+
+    fn set(&self, values: &Map<String, Json>) -> impl Future<Output = Result<(), Failure>> + Send {
+        Session::set(self, values)
+    }
+
+    fn is_closed(&self) -> bool {
+        Session::is_closed(self)
+    }
+
+    fn closed(&self) -> impl Future<Output = String> + Send {
+        Session::closed(self)
+    }
+}
+
 /// Runs the daemon: brings the target up, then serves until it exits.
 pub async fn serve(settings: Settings) -> Result<(), Failure> {
     let idle_timeout = settings.idle_timeout;
@@ -381,32 +449,138 @@ pub async fn serve(settings: Settings) -> Result<(), Failure> {
         Err(failure) => tell(&Reply::Error(failure.clone())),
     }
     let ((session, listener, dir, _lock), _) = up?;
+    let session = Arc::new(session);
     eprintln!("tiny-hil daemon {} serving", std::process::id());
 
-    let reason = loop {
-        let accepted = tokio::select! {
-            biased;
-            reason = session.closed() => break format!("DSLite went away: {reason}"),
-            accepted = timeout(idle_timeout, listener.accept()) => accepted,
-        };
-        match accepted {
-            Err(_) => break format!("idle for {idle_timeout:?}"),
-            Ok(Err(err)) => eprintln!("accepting: {err}"),
-            Ok(Ok((stream, _))) => {
-                if let Some(reason) = answer(stream, &session).await {
-                    break reason;
-                }
-            }
-        }
-    };
+    let reason = serve_loop(
+        listener,
+        Arc::clone(&session),
+        Some(&dir),
+        idle_timeout,
+        IO_TIMEOUT,
+    )
+    .await;
     eprintln!("exiting: {reason}");
-    drop(listener);
-    let _ = std::fs::remove_file(port_file(&dir));
     // A failed restart can leave the target halted at reset or at `main`.
     if !session.release().await {
         eprintln!("could not make sure the target is running");
     }
     Ok(())
+}
+
+/// Accepts and serves connections concurrently until `stop`, a failed
+/// `restart`, a lost connection, or `idle_timeout` with no active requests.
+/// Drops `listener`, removes the port file (if `dir` is given) and drains
+/// in-flight replies before returning the exit reason.
+async fn serve_loop<T: Target>(
+    listener: TcpListener,
+    target: Arc<T>,
+    dir: Option<&Path>,
+    idle_timeout: Duration,
+    io_timeout: Duration,
+) -> String {
+    let lifecycle = Arc::new(RwLock::new(()));
+    let (exit_tx, mut exit_rx) = watch::channel::<Option<String>>(None);
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut idle_until = Instant::now().checked_add(idle_timeout);
+
+    let reason = loop {
+        tokio::select! {
+            biased;
+            _ = exit_rx.changed() => {
+                if let Some(reason) = exit_rx.borrow().clone() {
+                    break reason;
+                }
+            }
+            reason = target.closed() => {
+                let message = format!("DSLite went away: {reason}");
+                record_exit(&exit_tx, &message);
+                break exit_rx.borrow().clone().unwrap_or(message);
+            }
+            Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Err(err) = joined {
+                    eprintln!("connection task: {err}");
+                }
+                if tasks.is_empty() {
+                    idle_until = Instant::now().checked_add(idle_timeout);
+                }
+            }
+            _ = wait_idle(idle_until), if tasks.is_empty() => {
+                let message = format!("idle for {idle_timeout:?}");
+                record_exit(&exit_tx, &message);
+                break message;
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Err(err) => eprintln!("accepting: {err}"),
+                    Ok((stream, _)) => {
+                        let target = Arc::clone(&target);
+                        let lifecycle = Arc::clone(&lifecycle);
+                        let exit_tx = exit_tx.clone();
+                        tasks.spawn(async move {
+                            answer(stream, &*target, &lifecycle, &exit_tx, io_timeout).await;
+                        });
+                    }
+                }
+            }
+        }
+    };
+    if let Some(dir) = dir {
+        let _ = std::fs::remove_file(port_file(dir));
+    }
+    record_exit(&exit_tx, &reason);
+    // Drain connections already sitting in the OS listen backlog before
+    // closing the socket so they receive `busy` rather than a TCP reset.
+    if let Ok(std_listener) = listener.into_std() {
+        let _ = std_listener.set_nonblocking(true);
+        for _ in 0..MAX_SHUTDOWN_DRAIN {
+            match std_listener.accept() {
+                Ok((stream, _)) => {
+                    if stream.set_nonblocking(true).is_ok()
+                        && let Ok(stream) = TcpStream::from_std(stream)
+                    {
+                        tasks.spawn(reply_busy(stream, io_timeout));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    while let Some(joined) = tasks.join_next().await {
+        if let Err(err) = joined {
+            eprintln!("connection task: {err}");
+        }
+    }
+    reason
+}
+
+async fn wait_idle(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn record_exit(exit_tx: &watch::Sender<Option<String>>, reason: &str) {
+    exit_tx.send_if_modified(|current| {
+        if current.is_none() {
+            *current = Some(reason.to_owned());
+            true
+        } else {
+            false
+        }
+    });
 }
 
 /// Takes the lock, brings the target up and starts listening. The lock
@@ -461,57 +635,118 @@ fn tell(line: &impl Serialize) {
         .and_then(|()| stdout.flush());
 }
 
-async fn ready(session: &Session) -> Result<Json, Failure> {
-    let mut status = session.status().await?;
+async fn ready<T: Target>(target: &T) -> Result<Json, Failure> {
+    let mut status = target.status().await?;
     status["state"] = json!("ready");
     Ok(status)
 }
 
-/// Answers one connection. Returns why the daemon should exit, if it
-/// should.
-async fn answer(stream: TcpStream, session: &Session) -> Option<String> {
+/// Answers one connection. Signals `exit_tx` if the request triggers exit.
+async fn answer<T: Target>(
+    stream: TcpStream,
+    target: &T,
+    lifecycle: &RwLock<()>,
+    exit_tx: &watch::Sender<Option<String>>,
+    io_timeout: Duration,
+) {
     let (receiver, mut sender) = stream.into_split();
+    let mut reader = BufReader::new(receiver);
     let mut line = String::new();
-    let read = timeout(READ_TIMEOUT, BufReader::new(receiver).read_line(&mut line)).await;
-    if !matches!(read, Ok(Ok(1..))) {
-        return None;
-    }
-    let (result, exit) = match serde_json::from_str::<Request>(&line) {
-        Ok(request) => handle(request, session).await,
-        Err(err) => (
-            Err(Failure::new(
-                Kind::Daemon,
-                format!("unreadable request: {err}"),
-            )),
-            None,
-        ),
+    let mut exit_rx = exit_tx.subscribe();
+    let read = tokio::select! {
+        biased;
+        read = timeout(io_timeout, reader.read_line(&mut line)) => Some(read),
+        _ = exit_rx.wait_for(Option::is_some) => None,
+    };
+    let result = match read {
+        None => {
+            write_reply(&mut sender, &Reply::Error(busy()), io_timeout).await;
+            let _ = timeout(io_timeout, sender.shutdown()).await;
+            linger_drain(&mut reader).await;
+            return;
+        }
+        Some(read) => {
+            if !matches!(read, Ok(Ok(1..))) {
+                return;
+            }
+            match serde_json::from_str::<Request>(&line) {
+                Ok(request) => handle(request, target, lifecycle, exit_tx).await,
+                Err(err) => Err(Failure::new(
+                    Kind::Daemon,
+                    format!("unreadable request: {err}"),
+                )),
+            }
+        }
     };
     let reply = match result {
         Ok(json) => Reply::Ok(json),
         Err(failure) => Reply::Error(failure),
     };
-    let mut text = serde_json::to_string(&reply).expect("replies serialise");
-    text.push('\n');
-    if let Err(err) = sender.write_all(text.as_bytes()).await {
-        eprintln!("replying: {err}");
-    }
-    exit
+    write_reply(&mut sender, &reply, io_timeout).await;
 }
 
-/// Carries out one request. Returns its result, and why the daemon should
-/// exit after replying, if it should.
-async fn handle(request: Request, session: &Session) -> (Result<Json, Failure>, Option<String>) {
+async fn reply_busy(stream: TcpStream, io_timeout: Duration) {
+    let (mut receiver, mut sender) = stream.into_split();
+    write_reply(&mut sender, &Reply::Error(busy()), io_timeout).await;
+    let _ = timeout(io_timeout, sender.shutdown()).await;
+    linger_drain(&mut receiver).await;
+}
+
+/// Drains unread client bytes briefly until EOF so closing the socket does
+/// not emit a TCP RST that wipes a `busy` reply still in flight.
+async fn linger_drain(reader: &mut (impl AsyncReadExt + Unpin)) {
+    let mut buf = [0u8; 4096];
+    let _ = timeout(LINGER_TIMEOUT, async {
+        while matches!(reader.read(&mut buf).await, Ok(1..)) {}
+    })
+    .await;
+}
+
+async fn write_reply(
+    sender: &mut tokio::net::tcp::OwnedWriteHalf,
+    reply: &Reply,
+    io_timeout: Duration,
+) {
+    let mut text = serde_json::to_string(reply).expect("replies serialise");
+    text.push('\n');
+    match timeout(io_timeout, sender.write_all(text.as_bytes())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => eprintln!("replying: {err}"),
+        Err(_) => eprintln!("replying: timed out after {io_timeout:?}"),
+    }
+}
+
+/// Carries out one request under the lifecycle lock and signals `exit_tx`
+/// when the daemon should exit after replying.
+async fn handle<T: Target>(
+    request: Request,
+    target: &T,
+    lifecycle: &RwLock<()>,
+    exit_tx: &watch::Sender<Option<String>>,
+) -> Result<Json, Failure> {
+    let exclusive = matches!(request, Request::Stop | Request::Restart);
+    let (_read, _write) = if exclusive {
+        (None, Some(lifecycle.write().await))
+    } else {
+        (Some(lifecycle.read().await), None)
+    };
+    if exit_tx.borrow().is_some() {
+        return Err(busy());
+    }
     // Whatever failed, a failed restart leaves the target in no known state.
     let restart = request == Request::Restart;
     let result = match request {
-        Request::Stop => return (Ok(json!({ "stopped": true })), Some("stop".to_owned())),
-        Request::Restart => session
+        Request::Stop => {
+            record_exit(exit_tx, "stop");
+            return Ok(json!({ "stopped": true }));
+        }
+        Request::Restart => target
             .restart()
             .await
             .map(|()| json!({ "restarted": true })),
-        Request::Status => ready(session).await,
-        Request::Get { paths } => session.get(&paths).await.map(Json::Object),
-        Request::Set { values } => session
+        Request::Status => ready(target).await,
+        Request::Get { paths } => target.get(&paths).await.map(Json::Object),
+        Request::Set { values } => target
             .set(&values)
             .await
             .map(|()| json!({ "written": values.len() })),
@@ -519,22 +754,18 @@ async fn handle(request: Request, session: &Session) -> (Result<Json, Failure>, 
     match result {
         Err(mut failure) => {
             // Whatever failed, if DSLite has gone, that is the failure.
-            if session.is_closed() {
+            if target.is_closed() {
                 failure.kind = Kind::Lost;
             }
             if restart || failure.kind == Kind::Lost {
-                return stopped(failure);
+                let reason = failure.message.clone();
+                failure.message.push_str("; tiny-hil has stopped");
+                record_exit(exit_tx, &reason);
             }
-            (Err(failure), None)
+            Err(failure)
         }
-        result => (result, None),
+        ok => ok,
     }
-}
-
-fn stopped(mut failure: Failure) -> (Result<Json, Failure>, Option<String>) {
-    let reason = failure.message.clone();
-    failure.message.push_str("; tiny-hil has stopped");
-    (Err(failure), Some(reason))
 }
 
 #[cfg(test)]
@@ -607,5 +838,423 @@ mod tests {
         assert!(!locked(&dir));
         daemon.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FakeTarget {
+        gate: Arc<tokio::sync::Notify>,
+        entered: Arc<tokio::sync::Notify>,
+        active_reads: std::sync::atomic::AtomicUsize,
+        restart_saw_active: std::sync::atomic::AtomicUsize,
+        restart_gate: Option<Arc<tokio::sync::Notify>>,
+        restart_entered: Arc<tokio::sync::Notify>,
+        closed: watch::Receiver<Option<String>>,
+    }
+
+    impl FakeTarget {
+        fn new(
+            restart_gate: Option<Arc<tokio::sync::Notify>>,
+        ) -> (Arc<Self>, watch::Sender<Option<String>>) {
+            let (closed_tx, closed) = watch::channel(None);
+            let target = Arc::new(Self {
+                gate: Arc::new(tokio::sync::Notify::new()),
+                entered: Arc::new(tokio::sync::Notify::new()),
+                active_reads: std::sync::atomic::AtomicUsize::new(0),
+                restart_saw_active: std::sync::atomic::AtomicUsize::new(0),
+                restart_gate,
+                restart_entered: Arc::new(tokio::sync::Notify::new()),
+                closed,
+            });
+            (target, closed_tx)
+        }
+    }
+
+    impl Target for FakeTarget {
+        async fn status(&self) -> Result<Json, Failure> {
+            Ok(json!({ "target": "running" }))
+        }
+
+        async fn restart(&self) -> Result<(), Failure> {
+            let active = self.active_reads.load(std::sync::atomic::Ordering::SeqCst);
+            self.restart_saw_active
+                .fetch_add(active, std::sync::atomic::Ordering::SeqCst);
+            self.restart_entered.notify_one();
+            if let Some(gate) = &self.restart_gate {
+                gate.notified().await;
+            }
+            Ok(())
+        }
+
+        async fn get(&self, paths: &[String]) -> Result<Map<String, Json>, Failure> {
+            self.active_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entered.notify_one();
+            if paths.first().map(String::as_str) == Some("wait") {
+                self.gate.notified().await;
+            }
+            self.active_reads
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let mut out = Map::new();
+            for path in paths {
+                if path == "huge" {
+                    out.insert(path.clone(), json!("x".repeat(4 * 1024 * 1024)));
+                } else {
+                    out.insert(path.clone(), json!(1));
+                }
+            }
+            Ok(out)
+        }
+
+        async fn set(&self, _values: &Map<String, Json>) -> Result<(), Failure> {
+            Ok(())
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed.borrow().is_some()
+        }
+
+        async fn closed(&self) -> String {
+            let mut closed = self.closed.clone();
+            match closed.wait_for(Option::is_some).await {
+                Ok(reason) => reason.clone().unwrap_or_else(|| "closed".to_owned()),
+                Err(_) => "closed".to_owned(),
+            }
+        }
+    }
+
+    async fn send_request(port: u16, request: &Request) -> Result<Json, Failure> {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        exchange(stream, request, Path::new(".")).await
+    }
+
+    #[tokio::test]
+    async fn reads_run_concurrently_and_restart_is_exclusive() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let restart_gate = Arc::new(tokio::sync::Notify::new());
+        let (target, _closed_tx) = FakeTarget::new(Some(Arc::clone(&restart_gate)));
+        let server = tokio::spawn(serve_loop(
+            listener,
+            Arc::clone(&target),
+            None,
+            Duration::from_secs(60),
+            IO_TIMEOUT,
+        ));
+
+        // Start a blocked `get`: a second `get` and `status` must complete
+        // concurrently while the first is still waiting.
+        let first_entered = target.entered.notified();
+        let first = tokio::spawn(async move {
+            send_request(
+                port,
+                &Request::Get {
+                    paths: vec!["wait".to_owned()],
+                },
+            )
+            .await
+        });
+        first_entered.await;
+
+        let second = timeout(
+            Duration::from_secs(2),
+            send_request(
+                port,
+                &Request::Get {
+                    paths: vec!["fast".to_owned()],
+                },
+            ),
+        )
+        .await
+        .expect("concurrent get must not block behind first get")
+        .unwrap();
+        assert_eq!(second, json!({ "fast": 1 }));
+
+        // Queue `restart`: it must wait until the active `get` finishes.
+        let restart_entered = target.restart_entered.notified();
+        let restart = tokio::spawn(async move { send_request(port, &Request::Restart).await });
+        sleep(Duration::from_millis(30)).await;
+        assert!(
+            !restart.is_finished(),
+            "restart must wait for active get to finish"
+        );
+        target.gate.notify_waiters();
+        first.await.unwrap().unwrap();
+        restart_entered.await;
+        assert_eq!(
+            target
+                .restart_saw_active
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "restart must not overlap active reads"
+        );
+
+        // A `get` sent while `restart` runs must wait for `restart` to finish.
+        let after = tokio::spawn(async move {
+            send_request(
+                port,
+                &Request::Get {
+                    paths: vec!["after".to_owned()],
+                },
+            )
+            .await
+        });
+        sleep(Duration::from_millis(30)).await;
+        assert!(
+            !after.is_finished(),
+            "get must wait for active restart to finish"
+        );
+        restart_gate.notify_one();
+        restart.await.unwrap().unwrap();
+        assert_eq!(after.await.unwrap().unwrap(), json!({ "after": 1 }));
+
+        assert_eq!(
+            send_request(port, &Request::Stop).await.unwrap(),
+            json!({ "stopped": true })
+        );
+        assert_eq!(server.await.unwrap(), "stop");
+    }
+
+    #[tokio::test]
+    async fn stop_rejects_queued_requests_as_busy() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (target, _closed_tx) = FakeTarget::new(None);
+        let server = tokio::spawn(serve_loop(
+            listener,
+            Arc::clone(&target),
+            None,
+            Duration::from_secs(60),
+            IO_TIMEOUT,
+        ));
+
+        let entered = target.entered.notified();
+        let first = tokio::spawn(async move {
+            send_request(
+                port,
+                &Request::Get {
+                    paths: vec!["wait".to_owned()],
+                },
+            )
+            .await
+        });
+        entered.await;
+
+        // Queue `stop`, then queue a `get` behind it (write-preferring RwLock).
+        let stop = tokio::spawn(async move { send_request(port, &Request::Stop).await });
+        sleep(Duration::from_millis(20)).await;
+        let late = tokio::spawn(async move {
+            send_request(
+                port,
+                &Request::Get {
+                    paths: vec!["fast".to_owned()],
+                },
+            )
+            .await
+        });
+        sleep(Duration::from_millis(20)).await;
+
+        target.gate.notify_waiters();
+        assert_eq!(first.await.unwrap().unwrap(), json!({ "wait": 1 }));
+        assert_eq!(stop.await.unwrap().unwrap(), json!({ "stopped": true }));
+        let late_err = late.await.unwrap().unwrap_err();
+        assert_eq!(late_err.kind, Kind::Busy);
+        assert_eq!(server.await.unwrap(), "stop");
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_waits_for_active_requests() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (target, _closed_tx) = FakeTarget::new(None);
+        let idle = Duration::from_millis(120);
+        let server = tokio::spawn(serve_loop(
+            listener,
+            Arc::clone(&target),
+            None,
+            idle,
+            IO_TIMEOUT,
+        ));
+
+        let entered = target.entered.notified();
+        let slow = tokio::spawn(async move {
+            send_request(
+                port,
+                &Request::Get {
+                    paths: vec!["wait".to_owned()],
+                },
+            )
+            .await
+        });
+        entered.await;
+        // Stay active well past the idle timeout.
+        sleep(Duration::from_millis(200)).await;
+        assert!(
+            !server.is_finished(),
+            "daemon must not time out while a request is active"
+        );
+        target.gate.notify_waiters();
+        assert_eq!(slow.await.unwrap().unwrap(), json!({ "wait": 1 }));
+
+        // Idle countdown starts fresh after the active request finishes.
+        sleep(idle / 2).await;
+        assert!(
+            !server.is_finished(),
+            "daemon must wait the full idle timeout after the last reply"
+        );
+
+        let reason = timeout(Duration::from_secs(2), server)
+            .await
+            .expect("daemon exits after becoming idle")
+            .unwrap();
+        assert!(reason.starts_with("idle for "), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn stalled_reply_does_not_block_shutdown() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (target, _closed_tx) = FakeTarget::new(None);
+        let server = tokio::spawn(serve_loop(
+            listener,
+            Arc::clone(&target),
+            None,
+            Duration::from_secs(60),
+            Duration::from_millis(80),
+        ));
+
+        // Send a request whose 4 MB reply fills the TCP buffers, and never read.
+        let mut stalled = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let entered = target.entered.notified();
+        stalled
+            .write_all(b"{\"cmd\":\"get\",\"paths\":[\"huge\"]}\n")
+            .await
+            .unwrap();
+        entered.await;
+
+        assert_eq!(
+            send_request(port, &Request::Stop).await.unwrap(),
+            json!({ "stopped": true })
+        );
+        let reason = timeout(Duration::from_secs(2), server)
+            .await
+            .expect("shutdown must not hang on a stalled reader")
+            .unwrap();
+        assert_eq!(reason, "stop");
+        drop(stalled);
+    }
+
+    #[tokio::test]
+    async fn connected_client_gets_busy_during_shutdown() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (target, _closed_tx) = FakeTarget::new(None);
+        let server = tokio::spawn(serve_loop(
+            listener,
+            Arc::clone(&target),
+            None,
+            Duration::from_secs(60),
+            IO_TIMEOUT,
+        ));
+
+        // Connect before `stop` without sending a request yet.
+        let pending = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(20)).await;
+
+        assert_eq!(
+            send_request(port, &Request::Stop).await.unwrap(),
+            json!({ "stopped": true })
+        );
+        let err = exchange(
+            pending,
+            &Request::Get {
+                paths: vec!["fast".to_owned()],
+            },
+            Path::new("."),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, Kind::Busy);
+        assert_eq!(server.await.unwrap(), "stop");
+    }
+
+    #[tokio::test]
+    async fn unaccepted_backlog_client_gets_busy_during_shutdown() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (target, closed_tx) = FakeTarget::new(None);
+        let server = tokio::spawn(serve_loop(
+            listener,
+            Arc::clone(&target),
+            None,
+            Duration::from_secs(60),
+            IO_TIMEOUT,
+        ));
+        // Let `serve_loop` enter `select!`, then queue a TCP connection in the
+        // kernel backlog AND trigger shutdown before `serve_loop` is polled
+        // again, so the biased select breaks on shutdown before `accept()`.
+        tokio::task::yield_now().await;
+        let backlog = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        backlog.set_nonblocking(true).unwrap();
+        let backlog = TcpStream::from_std(backlog).unwrap();
+        closed_tx.send_replace(Some("gone".to_owned()));
+
+        let err = exchange(backlog, &Request::Status, Path::new("."))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, Kind::Busy);
+        assert_eq!(server.await.unwrap(), "DSLite went away: gone");
+    }
+
+    #[tokio::test]
+    async fn large_request_during_shutdown_still_gets_busy() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (target, closed_tx) = FakeTarget::new(None);
+        let server = tokio::spawn(serve_loop(
+            listener,
+            Arc::clone(&target),
+            None,
+            Duration::from_secs(60),
+            IO_TIMEOUT,
+        ));
+        tokio::task::yield_now().await;
+        let backlog = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        backlog.set_nonblocking(true).unwrap();
+        let backlog = TcpStream::from_std(backlog).unwrap();
+        closed_tx.send_replace(Some("gone".to_owned()));
+
+        // A ~2 MB request that cannot fit in the socket send buffer at once.
+        let paths = (0..100_000)
+            .map(|i| format!("g_signal_{i:06}"))
+            .collect::<Vec<_>>();
+        let err = exchange(backlog, &Request::Get { paths }, Path::new("."))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, Kind::Busy);
+        assert_eq!(server.await.unwrap(), "DSLite went away: gone");
+    }
+
+    #[tokio::test]
+    async fn huge_idle_timeout_does_not_overflow() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (target, _closed_tx) = FakeTarget::new(None);
+        let server = tokio::spawn(serve_loop(
+            listener,
+            Arc::clone(&target),
+            None,
+            Duration::from_secs(u64::MAX),
+            IO_TIMEOUT,
+        ));
+        assert_eq!(
+            send_request(port, &Request::Stop).await.unwrap(),
+            json!({ "stopped": true })
+        );
+        assert_eq!(server.await.unwrap(), "stop");
     }
 }
