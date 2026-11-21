@@ -124,7 +124,6 @@ async fn run(cli: TinyHil) -> Result<Json, Failure> {
             // a running daemon is stopped or a new one spawned.
             settings.check_files()?;
             session::check_image(&settings)?;
-            session::refuse_sim(&settings)?;
             daemon::start(&settings).await
         }
         Command::Stop => daemon::stop().await,

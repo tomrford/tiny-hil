@@ -4,10 +4,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde_json::{Map, json};
-use tiny_hil::config::{Settings, SimConfig};
+use serde_json::json;
+use tiny_hil::config::SimConfig;
 use tiny_hil::error::{Failure, Kind};
-use tiny_hil::session;
 use tiny_hil::sim::{self, SimPlan};
 use tiny_hil::symbols::Image;
 
@@ -210,8 +209,8 @@ fn every_problem_is_reported() {
     assert_eq!(paths, ["sim.inputs.t", "sim.inputs.x", "sim.outputs.y"]);
 }
 
-#[tokio::test]
-async fn start_checks_sim_against_the_image_then_refuses_it() {
+#[test]
+fn start_checks_sim_and_compiles_the_script_before_any_daemon() {
     let dir = std::env::temp_dir().join(format!("tiny-hil-sim-start-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -219,18 +218,19 @@ async fn start_checks_sim_against_the_image_then_refuses_it() {
     let ccxml = dir.join("target.ccxml");
     let script = dir.join("plant.rhai");
     let program = std::path::absolute(FIXTURE).unwrap();
-    for file in [&dslite, &ccxml, &script] {
+    for file in [&dslite, &ccxml] {
         std::fs::write(file, "").unwrap();
     }
 
-    // Hold the daemon lock to prove `start` checks and refuses `[sim]` before
-    // touching or stopping any running daemon.
+    // A daemon holding the lock without serving: `start` answers `busy`
+    // once it gets as far as stopping it, so the checks before it passed.
     let runtime_dir = dir.join("runtime");
     std::fs::create_dir_all(&runtime_dir).unwrap();
     let lock = std::fs::File::create(runtime_dir.join("daemon.lock")).unwrap();
     lock.try_lock().unwrap();
 
-    let run_start = |sim_toml: &str| {
+    let run_start = |sim_toml: &str, source: &str| {
+        std::fs::write(&script, source).unwrap();
         let cfg = dir.join("tiny-hil.toml");
         std::fs::write(
             &cfg,
@@ -247,50 +247,57 @@ async fn start_checks_sim_against_the_image_then_refuses_it() {
             .env(tiny_hil::daemon::RUNTIME_DIR_VAR, &runtime_dir)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+        let json = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+        (output.status.code(), json["error"].clone())
     };
+    let sim = "[sim]\nscript = \"plant.rhai\"\n[sim.outputs]\ncount = \"g_block.count\"\n";
 
-    // Invalid binding fails at image check (`config`), before `unavailable`.
-    let bad = run_start("[sim]\nscript = \"plant.rhai\"\n[sim.outputs]\ntable = \"g_table[0]\"\n");
-    assert_eq!(bad["error"]["kind"], "config", "{bad}");
+    let (code, error) = run_start(
+        "[sim]\nscript = \"plant.rhai\"\n[sim.outputs]\ntable = \"g_table[0]\"\n",
+        "",
+    );
+    assert_eq!((code, error["kind"].as_str()), (Some(1), Some("config")));
     assert!(
-        bad["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("is const"),
-        "{bad}"
+        error["message"].as_str().unwrap().contains("is const"),
+        "{error}"
     );
 
-    // Valid `[sim]` passes file and image checks, then stops with `unavailable`.
-    let valid =
-        run_start("[sim]\nscript = \"plant.rhai\"\n[sim.outputs]\ncount = \"g_block.count\"\n");
-    assert_eq!(valid["error"]["kind"], "unavailable", "{valid}");
+    for (source, expected) in [
+        ("count = ;", "[sim] script "),
+        // Strict variables: a typo fails before the first tick.
+        ("count = cuont + 1;", "Undefined variable: cuont"),
+    ] {
+        let (code, error) = run_start(sim, source);
+        assert_eq!(
+            (code, error["kind"].as_str()),
+            (Some(1), Some("config")),
+            "{error}"
+        );
+        assert!(
+            error["message"].as_str().unwrap().contains(expected),
+            "{error}"
+        );
+    }
 
-    // `Session::start` itself enforces the same guard before spawning DSLite.
-    let settings = Settings {
-        file: None,
-        dslite: Some(dslite),
-        program,
-        ccxml,
-        core: None,
-        run_to: "main".to_owned(),
-        boot_timeout: Duration::from_secs(5),
-        idle_timeout: Duration::from_secs(60),
-        defaults: Map::new(),
-        sim: Some(SimConfig {
-            script,
-            period: Duration::from_millis(20),
-            max_dt: Duration::from_millis(100),
-            inputs: BTreeMap::new(),
-            outputs: BTreeMap::from([("count".to_owned(), "g_block.count".to_owned())]),
-            vars: Map::new(),
-        }),
-    };
-    let err = session::Session::start(settings, &|_| {})
-        .await
-        .unwrap_err();
-    assert_eq!(err.kind, Kind::Unavailable);
+    let (code, error) = run_start(
+        &format!("[defaults]\n\"sim::nope\" = 1\n\n{sim}"),
+        "count = 1;",
+    );
+    assert_eq!(
+        (code, error["kind"].as_str()),
+        (Some(1), Some("no_variable")),
+        "{error}"
+    );
+
+    let (code, error) = run_start(
+        &format!("[defaults]\n\"sim::count\" = 3\n\"g_plain.count\" = 2\n\n{sim}"),
+        "count = 1;",
+    );
+    assert_eq!(
+        (code, error["kind"].as_str()),
+        (Some(2), Some("busy")),
+        "{error}"
+    );
 
     drop(lock);
     let _ = std::fs::remove_dir_all(&dir);

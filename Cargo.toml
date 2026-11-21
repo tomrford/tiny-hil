@@ -13,6 +13,7 @@ futures-util = "0.3.34"
 gimli = { version = "0.34.0", default-features = false, features = ["read-all", "std"] }
 humantime-serde = "1"
 object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
+rhai = { version = "1.27.0", features = ["sync"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 thiserror = "2.0.21"

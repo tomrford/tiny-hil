@@ -64,6 +64,9 @@ pub enum Kind {
     /// The running daemon is another version of tiny-hil. `start`
     /// replaces it.
     Version,
+    /// The simulation's script failed, or the simulation stopped on an
+    /// earlier failure. `restart` runs it again.
+    Sim,
     /// A command reserved for later.
     Unavailable,
 }
@@ -78,6 +81,7 @@ impl Kind {
             | Self::Lost
             | Self::Halted
             | Self::Daemon
+            | Self::Sim
             | Self::Version => 2,
             _ => 1,
         }

@@ -97,6 +97,8 @@ failed. Error kinds worth branching on:
 - `busy`: the daemon is starting or exiting. Try again.
 - `version`: the running daemon is another version of tiny-hil, as after
   installing a new one. Run `start` again. `status` shows both versions.
+- `sim`: the simulation's script failed, now or on an earlier tick. Run
+  `restart`.
 
 ### Writing values
 
@@ -144,6 +146,81 @@ ccxml = "targetConfigs/F280049C.ccxml"
 If the firmware initialises its variables in `main`, the defaults written
 there are overwritten; set `run_to` to a function called after the
 firmware's own initialisation.
+
+### Simulation
+
+An optional `[sim]` table runs a [Rhai](https://rhai.rs) script on the
+host against the running firmware, for closing slow loops: a battery, a
+bus voltage, a sensor that faults on command. It ticks at tens of hertz
+with jitter, so it suits software logic, not control loops.
+
+```toml
+[sim]
+script = "sim/plant.rhai"   # relative to tiny-hil.toml
+# period = "20ms"           # time between ticks; "0s" runs them back to back
+# max_dt = "100ms"          # the longest dt a late tick gets (default: 5 periods, at least 100 ms)
+
+[sim.inputs]                # read from the firmware before each tick
+duty = "g_pwm.duty"
+
+[sim.outputs]               # written to the firmware after each tick
+v_bus_adc = "g_adc.v_bus"
+
+[sim.vars]                  # the model's own state, with initial values
+v_bus = 0.0
+fault_open = false
+```
+
+```rust
+// sim/plant.rhai, run top to bottom on every tick.
+let target = if fault_open { 0.0 } else { 48.0 * duty / 1000.0 };
+v_bus += (target - v_bus) * dt / 0.05;
+v_bus_adc = (v_bus / 60.0 * 4095.0).round().to_int();
+```
+
+Each tick reads the inputs, sets `dt` (seconds since the last tick, at
+most `max_dt`) and `t` (the sum of every `dt` since the last `start` or
+`restart`, so it lags the clock by any time clamped), runs the script, and
+writes the outputs. Inputs, outputs and vars are script variables that
+keep their values between ticks. `let` makes a local for one tick. A
+top-level `let` on a model name is an error, since the value would be
+dropped; inside a block (`if`, a loop) it shadows the model's value
+unnoticed until the block ends. A name the script does not know fails when it compiles; inside
+`fn`, only arguments are visible. Integers stay integers (`7 / 2` is `3`),
+and an integer output needs an integer (`.round().to_int()`), even when a
+float happens to be whole. A 64-bit value past Rhai's integers reads as
+its decimal text. `print`
+goes to the daemon log.
+
+Outputs start as the firmware holds them after the defaults. `start` and
+`restart` step the model once with `dt = 0` and write its outputs before
+the target runs, so the firmware never starts on values the model did not
+choose. `restart` re-reads the script, so a plant change needs no
+reflash. A script that does not compile fails the restart with the target
+and the simulation left as they were. The rest of `tiny-hil.toml` is only
+read by `start`.
+
+Model values are `sim::` paths in `get`, `set` and `[defaults]`:
+
+```sh
+tiny-hil get sim::v_bus g_state      # {"sim::v_bus": 47.9, "g_state": "RUN"}
+tiny-hil set '{"sim::fault_open": true}'
+```
+
+`sim::t`, `sim::dt` and the inputs and outputs can be read too, and
+`sim::curve[2]` or `sim::pack.r` reach into arrays and tables. A value set
+lands between two ticks, and the script sees it on the next one. An input,
+`t` and `dt` are overwritten by the next tick, and an output by the script
+if it assigns it; `[defaults]` refuses inputs, `t` and `dt` for that
+reason. Setting a number into a float var keeps it a float. One `set`
+cannot name a value and a member of it (`sim::pack` and `sim::pack.r`).
+
+`status` reports the simulation under `daemon.sim`: its `state`
+(`running`, `halted`, `stopped`), `t`, `ticks`, the measured `period_ms`
+and `tick_ms`, and how many ticks had their `dt` `clamped`. A halted
+target pauses the simulation. A script error, or an output that does not
+fit its C type, stops it: `sim::` paths then fail with `sim`, and
+`status` shows the `error`, until `restart`.
 
 ## Preparing a firmware project
 

@@ -24,7 +24,8 @@
 //! own websocket, the port is open to every local user.
 //!
 //! It exits on `stop` (which a new `start` sends), after its idle timeout
-//! with no active requests, after a failed `restart`, and when DSLite stops
+//! with no active requests (simulation ticks do not count), after a failed
+//! `restart` unless only the simulation's script failed, and when DSLite stops
 //! answering in time ([`Kind::Lost`]) or goes away. On the way out it sets
 //! the target running if it is halted.
 
@@ -771,7 +772,8 @@ async fn handle<T: Target>(
     if exit_tx.borrow().is_some() {
         return Err(busy());
     }
-    // Whatever failed, a failed restart leaves the target in no known state.
+    // A failed restart leaves the target in no known state, unless only the
+    // simulation's script failed (see below).
     let restart = request == Request::Restart;
     let result = match request {
         Request::Stop => {
@@ -795,7 +797,10 @@ async fn handle<T: Target>(
             if target.is_closed() {
                 failure.kind = Kind::Lost;
             }
-            if restart || failure.kind == Kind::Lost {
+            // A restart that failed on the script left the target as it was
+            // (`config`) or running (`sim`); any other left it unknown.
+            let target_known = matches!(failure.kind, Kind::Config | Kind::Sim);
+            if (restart && !target_known) || failure.kind == Kind::Lost {
                 let reason = failure.message.clone();
                 failure.message.push_str("; tiny-hil has stopped");
                 record_exit(exit_tx, &reason);

@@ -35,10 +35,10 @@ use queue::{Queue, Request, Response, Submission};
 pub enum Priority {
     /// Large reads that can wait, such as configured chunks.
     Bulk,
-    /// Simulation ticks.
-    Sim,
-    /// Polls for `wait` conditions.
+    /// Polls for `wait` conditions, which can sample late without harm.
     Wait,
+    /// Simulation ticks, whose timing the model feels.
+    Sim,
     /// A `get` or `set` someone is waiting on.
     Interactive,
 }

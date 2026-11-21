@@ -128,6 +128,35 @@ Outputs cannot be `const`, since every write to flash would fail, or share
 a bit with another output, since two writers of one bit undo each other on
 every tick.
 
+The first model is a Rhai script run top to bottom each tick against one
+persistent scope, rather than a `step(dt)` function: Rhai functions cannot
+see the variables around them, so a function model would need its state
+passed in and out by hand. With a scope, every model value has a name
+tiny-hil knows before the script runs, which is what lets strict variables
+catch typos at compile time and lets `get` and `set` address any of them as
+`sim::name`. A tick's `let`s behave like C stack locals. Values agents want
+to see or drive from outside go in `[sim.vars]`.
+
+Model values share `get`, `set` and `[defaults]` with C values rather than
+having their own commands, so a test drives the plant and the firmware the
+same way, in one request. A `sim::` value can be set to anything, as a C
+value can: the model belongs to the user.
+
+`restart` re-reads the script, because plants are edited far more often
+than the firmware, and a reflash costs about 13 s. Before the target runs,
+the model steps once with `dt = 0` and its outputs are written, so the
+firmware never boots on a zeroed sensor and latches a fault that the test
+did not ask for. A restart waits for the tick in progress, writes
+included, so no tick overlaps the reset.
+
+A halted target pauses the model, and an error stops it, rather than the
+daemon: the firmware is still worth reading. A stopped model fails `sim::`
+reads so an agent never mistakes values that stopped moving for a plant
+at rest. Simulation ticks are outranked only by interactive `get` and
+`set`: a `wait` poll that lands late changes nothing, while a late tick
+distorts the plant. Ticks do not keep the daemon alive, so a forgotten
+simulation still lets go of the probe after the idle timeout.
+
 ## Licensing and naming
 
 - **Own code:** MIT. No TI code, `.ccxml` files or device XMLs are copied or

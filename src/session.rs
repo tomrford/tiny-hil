@@ -6,6 +6,13 @@
 //! defaults, run. Nothing else halts or reloads the target while the session
 //! lives.
 //!
+//! With `[sim]`, a restart first waits for the tick in progress and
+//! recompiles the script, so a broken script fails the restart before the
+//! target is touched. While the target is halted at `run_to` it starts the
+//! model over and writes its first outputs, then lets it tick once the
+//! target runs. `get` and `set` serve `sim::` paths from the model and the
+//! rest from the target, in one request.
+//!
 //! Every DSLite command has a time limit. Running past it means DSLite is
 //! still busy with the command, and it runs commands in order, so the
 //! session is no use after that: the failure is [`Kind::Lost`].
@@ -26,7 +33,7 @@ use crate::error::{Failure, Kind};
 use crate::plan::Planner;
 use crate::scheduler::{DEFAULT_LIMIT, Scheduler};
 use crate::signals::{self, Signals};
-use crate::sim;
+use crate::sim::{self, Model, Sim, SimPath};
 use crate::symbols::{Image, Write};
 
 /// Spawning DSLite, connecting, reading and writing memory, and other
@@ -49,12 +56,38 @@ pub struct Session {
     signals: Signals,
     state: watch::Receiver<TargetState>,
     defaults: Vec<(String, Write)>,
+    sim: Option<Running>,
     /// The program's size and modification time when it was loaded.
     stamp: Option<(u64, SystemTime)>,
     /// DSLite's root connection, kept open as long as the core's.
     debugger: Debugger,
     // Last, so DSLite is killed after the connections are dropped.
     _process: Process,
+}
+
+/// A simulation and its tick loop, stopped when dropped.
+#[derive(Debug)]
+struct Running {
+    sim: std::sync::Arc<Sim>,
+    defaults: Vec<(SimPath, Json)>,
+    task: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+/// What [`check_image`] found: the image, and the defaults and simulation
+/// checked against it.
+pub struct Checked {
+    pub image: Image,
+    pub defaults: Vec<(String, Write)>,
+    pub sim: Option<(sim::SimPlan, Model)>,
+    pub sim_defaults: Vec<(SimPath, Json)>,
 }
 
 impl Session {
@@ -64,8 +97,7 @@ impl Session {
     /// if it is halted, as the daemon does on its way out.
     pub async fn start(settings: Settings, progress: &dyn Fn(&str)) -> Result<Self, Failure> {
         settings.check_files()?;
-        let (image, defaults) = check_image(&settings)?;
-        refuse_sim(&settings)?;
+        let checked = check_image(&settings)?;
         let dslite = settings.dslite.clone().expect("check_files found DSLite");
         let stamp = stamp(&settings.program);
 
@@ -123,18 +155,27 @@ impl Session {
         progress(&format!("connecting to {name}"));
         within(COMMAND_TIMEOUT, "connecting to the target", core.connect()).await??;
 
-        let planner = Planner::for_image(&image);
+        let planner = Planner::for_image(&checked.image);
         let scheduler = Scheduler::spawn(core.clone(), planner, DEFAULT_LIMIT);
+        let sim = match (checked.sim, &settings.sim) {
+            (Some((plan, model)), Some(config)) => Some(Running {
+                sim: Sim::new(config.clone(), plan, model, scheduler.clone(), core.clone()),
+                defaults: checked.sim_defaults,
+                task: None,
+            }),
+            _ => None,
+        };
         let mut session = Self {
             settings,
             dslite,
             version,
             core,
-            signals: Signals::new(image, scheduler),
+            signals: Signals::new(checked.image, scheduler),
             // Flashing runs and halts the core dozens of times, so its
             // state is followed once the target is up.
             state: watch::channel(TargetState::default()).1,
-            defaults,
+            defaults: checked.defaults,
+            sim,
             stamp,
             debugger,
             _process: process,
@@ -147,6 +188,9 @@ impl Session {
             return Err(failure);
         }
         session.state = watch_state(&session.core);
+        if let Some(running) = &mut session.sim {
+            running.task = Some(running.sim.spawn().abort_handle());
+        }
         Ok(session)
     }
 
@@ -185,8 +229,19 @@ impl Session {
     }
 
     /// Resets the target, runs it to `run_to`, writes the defaults and lets
-    /// it run.
+    /// it run. With `[sim]`, see the module docs: a script that does not
+    /// compile fails with [`Kind::Config`] before the target is touched,
+    /// and one that fails its first step with [`Kind::Sim`] after the target
+    /// runs again.
     pub async fn restart(&self) -> Result<(), Failure> {
+        let sim = match &self.sim {
+            Some(running) => {
+                let paused = running.sim.pause().await;
+                let model = Model::compile(running.sim.config())?;
+                Some((running, paused, model))
+            }
+            None => None,
+        };
         within(COMMAND_TIMEOUT, "resetting the target", self.core.reset()).await??;
         within(
             self.settings.boot_timeout,
@@ -201,8 +256,19 @@ impl Session {
             self.signals.set(self.defaults.clone()),
         )
         .await??;
+        let Some((running, paused, model)) = sim else {
+            within(COMMAND_TIMEOUT, "running the target", self.core.run()).await??;
+            return Ok(());
+        };
+        let begun = running.sim.begin(&paused, model, &running.defaults).await;
+        if let Err(failure) = &begun
+            && failure.kind != Kind::Sim
+        {
+            return begun;
+        }
         within(COMMAND_TIMEOUT, "running the target", self.core.run()).await??;
-        Ok(())
+        running.sim.resume(paused);
+        begun
     }
 
     /// Sets the target running if it is halted, as a failed restart can
@@ -225,6 +291,14 @@ impl Session {
     /// logged, as nothing else can be done. Returns whether the target is
     /// running.
     pub async fn release(&self) -> bool {
+        if let Some(sim) = &self.sim {
+            // Once the tick in progress has written its outputs, if DSLite
+            // still answers.
+            let _paused = timeout(RESUME_TIMEOUT, sim.sim.pause()).await;
+            if let Some(task) = &sim.task {
+                task.abort();
+            }
+        }
         let running = self.resume().await;
         if !matches!(
             timeout(RESUME_TIMEOUT, self.core.disconnect()).await,
@@ -268,34 +342,107 @@ impl Session {
         ))
     }
 
-    /// Whether the connection to DSLite has ended.
+    /// Whether the connection to DSLite has ended, or a simulation tick
+    /// ran past its time limit, which leaves DSLite as busy.
     pub fn is_closed(&self) -> bool {
         self.core.connection().is_closed()
+            || self
+                .sim
+                .as_ref()
+                .is_some_and(|running| running.sim.is_lost())
     }
 
-    /// Resolves when the connection to DSLite has ended, with the reason.
+    /// Resolves when the connection to DSLite has ended, or a simulation
+    /// tick lost it, with the reason.
     pub async fn closed(&self) -> String {
-        self.core.connection().closed().await.to_string()
+        let connection = self.core.connection().closed();
+        let Some(running) = &self.sim else {
+            return connection.await.to_string();
+        };
+        tokio::select! {
+            reason = connection => reason.to_string(),
+            reason = running.sim.lost() => reason,
+        }
     }
 
-    /// Reads every scalar under `paths`. Fails if the target has halted.
+    /// Reads every scalar under `paths`, in the order asked. Fails if the
+    /// target has halted, when any path is the firmware's.
     pub async fn get(&self, paths: &[String]) -> Result<Map<String, Json>, Failure> {
-        let values = within(COMMAND_TIMEOUT, "reading", self.signals.get(paths)).await??;
-        self.check_running().await?;
+        let (firmware, model) = self.split_paths(paths)?;
+        if model.is_empty() {
+            let values = within(COMMAND_TIMEOUT, "reading", self.signals.get(paths)).await??;
+            self.check_running().await?;
+            return Ok(values);
+        }
+        let mut read = Map::new();
+        if !firmware.is_empty() {
+            read = within(COMMAND_TIMEOUT, "reading", self.signals.get(&firmware)).await??;
+            self.check_running().await?;
+        }
+        let sim = &self.sim.as_ref().expect("sim paths need a sim").sim;
+        let mut values = Map::new();
+        for path in paths {
+            match SimPath::parse(path) {
+                Some(path) => values.extend(sim.get(&path?)?),
+                None => {
+                    for scalar in
+                        signals::scalars(self.signals.image(), std::slice::from_ref(path))?
+                    {
+                        if let Some(value) = read.remove(&scalar.path) {
+                            values.insert(scalar.path, value);
+                        }
+                    }
+                }
+            }
+        }
         Ok(values)
     }
 
-    /// Writes a `set` object: nothing unless every value fits, then each
-    /// value on its own. Fails if the target has halted, or its state
-    /// cannot be read, though the values were written.
+    /// Writes a `set` object: nothing unless every value fits, then the
+    /// model's values at once and each of the firmware's on its own. Fails
+    /// if the target has halted, or its state cannot be read, though the
+    /// values were written.
     pub async fn set(&self, values: &Map<String, Json>) -> Result<(), Failure> {
-        let writes = signals::encode(self.signals.image(), values)?;
-        within(COMMAND_TIMEOUT, "writing", self.signals.set(writes)).await??;
+        let (firmware, model) = self.split_values(values)?;
+        let writes = signals::encode(self.signals.image(), &firmware)?;
+        // The firmware's values are checked, so this checks the model's
+        // before anything is set or written.
+        if let Some(running) = &self.sim
+            && !model.is_empty()
+        {
+            running.sim.set(&model)?;
+        }
+        let set: Vec<String> = model.iter().map(|(path, _)| path.text.clone()).collect();
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let result = within(COMMAND_TIMEOUT, "writing", self.signals.set(writes)).await?;
+        result.map_err(|mut failure| {
+            failure.written.splice(0..0, set.iter().cloned());
+            failure
+        })?;
         self.check_running().await.map_err(|mut failure| {
             failure.message.push_str(" (the values were written)");
             failure.written = values.keys().cloned().collect();
             failure
         })
+    }
+
+    /// The firmware's paths, and the model's when there is a model.
+    fn split_paths(&self, paths: &[String]) -> Result<(Vec<String>, Vec<SimPath>), Failure> {
+        let mut firmware = Vec::new();
+        let mut model = Vec::new();
+        for path in paths {
+            match self.sim.as_ref().and_then(|_| SimPath::parse(path)) {
+                Some(path) => model.push(path?),
+                None => firmware.push(path.clone()),
+            }
+        }
+        Ok((firmware, model))
+    }
+
+    fn split_values(&self, values: &Map<String, Json>) -> Result<Split, Failure> {
+        split_values(self.sim.is_some(), values)
     }
 
     /// What the daemon serves, for `status`.
@@ -306,6 +453,7 @@ impl Session {
             self.core.is_halted(),
         )
         .await??;
+        let sim = self.sim.as_ref().map(|running| running.sim.status());
         Ok(json!({
             "version": crate::VERSION,
             "program": self.settings.program,
@@ -316,13 +464,15 @@ impl Session {
             "dslite_version": self.version.version,
             "target": if halted { "halted" } else { "running" },
             "rebuilt": stamp(&self.settings.program) != self.stamp,
+            "sim": sim,
         }))
     }
 }
 
 /// Reads the program and checks `run_to`, the defaults and `[sim]` against
-/// it, everything about the image that can fail before the probe is touched.
-pub fn check_image(settings: &Settings) -> Result<(Image, Vec<(String, Write)>), Failure> {
+/// it, and compiles the script: everything about the image and the model
+/// that can fail before the probe is touched.
+pub fn check_image(settings: &Settings) -> Result<Checked, Failure> {
     let image = Image::open(&settings.program)?;
     if image.functions.binary_search(&settings.run_to).is_err() {
         return Err(Failure::new(
@@ -334,24 +484,42 @@ pub fn check_image(settings: &Settings) -> Result<(Image, Vec<(String, Write)>),
             ),
         ));
     }
-    let defaults = signals::encode(&image, &settings.defaults)?;
-    if let Some(sim) = &settings.sim {
-        sim::check(&image, sim)?;
-    }
-    Ok((image, defaults))
+    let (firmware, sim_defaults) = split_values(settings.sim.is_some(), &settings.defaults)?;
+    let defaults = signals::encode(&image, &firmware)?;
+    let sim = match &settings.sim {
+        Some(config) => {
+            let plan = sim::check(&image, config)?;
+            let model = Model::compile(config)?;
+            Sim::check_defaults(config, &model, &sim_defaults)?;
+            Some((plan, model))
+        }
+        None => None,
+    };
+    Ok(Checked {
+        image,
+        defaults,
+        sim,
+        sim_defaults,
+    })
 }
 
-/// Fails if the settings have a `[sim]` table, which cannot run yet, so it
-/// is never silently ignored. The CLI calls it after [`check_image`], so
-/// `start` still reports what is wrong with a `[sim]` table.
-pub fn refuse_sim(settings: &Settings) -> Result<(), Failure> {
-    match settings.sim {
-        Some(_) => Err(Failure::new(
-            Kind::Unavailable,
-            "[sim] configuration is valid, but running simulations is not implemented yet",
-        )),
-        None => Ok(()),
+/// The firmware's values of a `set` object, and the model's.
+type Split = (Map<String, Json>, Vec<(SimPath, Json)>);
+
+/// A `set` object split into the firmware's values and, when there is a
+/// model, its `sim::` values.
+fn split_values(sim: bool, values: &Map<String, Json>) -> Result<Split, Failure> {
+    let mut firmware = Map::new();
+    let mut model = Vec::new();
+    for (path, value) in values {
+        match SimPath::parse(path).filter(|_| sim) {
+            Some(parsed) => model.push((parsed?, value.clone())),
+            None => {
+                firmware.insert(path.clone(), value.clone());
+            }
+        }
     }
+    Ok((firmware, model))
 }
 
 /// What DSLite last said about the core.

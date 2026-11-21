@@ -59,10 +59,12 @@ Rough working list for early development.
 - [ ] `wait` (with simulation) semantics: condition syntax, poll rate, timeout output.
       Rhai is the shortlisted expression language
       ([docs/simulation-options.md](docs/simulation-options.md)).
-- [ ] Run `[sim]`: the table and its checks against the image are in
-      place, but `start` refuses it until a backend runs the model. Rhai
-      scripts first; Simulink FMUs would be another backend key beside
-      `script`; check a real FMU first
+- [ ] Simulation on the bench: the tick period and jitter on Windows
+      (its default timer resolution is about 15.6 ms, so a 20 ms period
+      may run at about 31 ms; `status` shows it), `get` latency with the
+      simulation running, and what `period = "0s"` reaches.
+- [ ] Other model backends: Simulink FMUs, or a JSON-lines subprocess,
+      as another key beside `script` in `[sim]`; check a real FMU first
       ([docs/simulation-options.md](docs/simulation-options.md)).
 - [ ] Planner, low priority: firmware using TI's bitfield headers places
       peripheral register structures in sections with `#pragma

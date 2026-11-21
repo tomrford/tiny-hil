@@ -3,11 +3,11 @@
 //!
 //! Each tick reads `[sim.inputs]` from the target, steps the model, and
 //! writes `[sim.outputs]` back. The model sees each binding and each of
-//! `[sim.vars]` as a variable of that name, plus `t` and `dt`.
+//! `[sim.vars]` as a variable of that name, plus `t` and `dt`. The model
+//! is a Rhai script ([`model`]); [`runner`] ticks it against the target.
 //!
-//! Only the contract is here so far: [`check`] holds a `[sim]` table
-//! against the image before the probe is touched, and `start` refuses to
-//! run one. What it checks does not depend on the model's language:
+//! [`check`] holds a `[sim]` table against the image before the probe is
+//! touched. What it checks does not depend on the model's language:
 //!
 //! - Every model name is an identifier in C and in Rhai, is not `t` or
 //!   `dt`, is not a Rhai keyword, and appears once across inputs, outputs
@@ -19,6 +19,12 @@
 //! - No two outputs share a bit, so neither silently undoes the other.
 //!   Disjoint bitfields of one word are fine, and an input may read what
 //!   an output writes.
+
+pub mod model;
+pub mod runner;
+
+pub use model::{Model, SimPath};
+pub use runner::{Paused, Probe, Sim};
 
 use crate::config::SimConfig;
 use crate::error::{Failure, Kind, PathError};
@@ -187,6 +193,19 @@ fn overlap(a: &Scalar, b: &Scalar) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keywords_are_the_ones_rhai_refuses() {
+        let engine = rhai::Engine::new();
+        let refused = |name: &str| engine.compile(format!("let {name} = 0;")).is_err();
+        for keyword in KEYWORDS {
+            assert!(refused(keyword), "Rhai takes {keyword} as a variable name");
+        }
+        for name in ["soc", "_x1", "global", "fn_", "Fn_", "v_bus", "letx"] {
+            assert!(!refused(name), "Rhai refuses {name}");
+            assert_eq!(name_problem(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn overlap_handles_u64_max_address_without_overflow() {
