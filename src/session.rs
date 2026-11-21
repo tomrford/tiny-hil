@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, interval_at, timeout};
 
 use crate::config::Settings;
-use crate::dslite::{self, Connection, Core, Debugger, Event, Process, Version};
+use crate::dslite::{self, Core, Debugger, Event, Process, Version};
 use crate::error::{Failure, Kind};
 use crate::plan::Planner;
 use crate::scheduler::{DEFAULT_LIMIT, Scheduler};
@@ -50,6 +50,8 @@ pub struct Session {
     defaults: Vec<(String, Write)>,
     /// The program's size and modification time when it was loaded.
     stamp: Option<(u64, SystemTime)>,
+    /// DSLite's root connection, kept open as long as the core's.
+    debugger: Debugger,
     // Last, so DSLite is killed after the connections are dropped.
     _process: Process,
 }
@@ -132,9 +134,10 @@ impl Session {
             state: watch::channel(TargetState::default()).1,
             defaults,
             stamp,
+            debugger,
             _process: process,
         };
-        if let Err(failure) = session.boot(debugger.connection(), progress).await {
+        if let Err(failure) = session.boot(progress).await {
             // After a time limit DSLite is still busy, so it could not.
             if failure.kind != Kind::Lost {
                 session.release().await;
@@ -147,7 +150,7 @@ impl Session {
 
     /// Sets the run-to label, programs the image, then runs the restart
     /// sequence.
-    async fn boot(&self, root: &Connection, progress: &dyn Fn(&str)) -> Result<(), Failure> {
+    async fn boot(&self, progress: &dyn Fn(&str)) -> Result<(), Failure> {
         // Where a restart halts to write the defaults.
         within(
             COMMAND_TIMEOUT,
@@ -158,7 +161,10 @@ impl Session {
         .await??;
         let program = &self.settings.program;
         progress(&format!("flashing {}", program.display()));
-        let events = [root.subscribe(), self.core.connection().subscribe()];
+        let events = [
+            self.debugger.connection().subscribe(),
+            self.core.connection().subscribe(),
+        ];
         // DSLite runs to `run_to` after loading, as after a restart.
         within(
             LOAD_TIMEOUT + self.settings.boot_timeout,

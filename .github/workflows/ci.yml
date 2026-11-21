@@ -25,3 +25,4 @@ jobs:
         if: runner.os == 'Linux'
       - run: cargo build --all-targets --locked
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked

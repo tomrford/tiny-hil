@@ -6,6 +6,8 @@
 //! write accepts: numbers and booleans as such, an enum as its enumerator's
 //! name, and a float that JSON cannot hold (`NaN`, `inf`) as a string.
 
+use std::collections::HashSet;
+
 use futures_util::future::join_all;
 use serde_json::{Map, Number, Value as Json};
 
@@ -96,6 +98,7 @@ impl Signals {
 /// that fails is reported.
 pub fn scalars(image: &Image, paths: &[String]) -> Result<Vec<Scalar>, Failure> {
     let mut scalars: Vec<Scalar> = Vec::new();
+    let mut seen = HashSet::new();
     let mut errors = Vec::new();
     for path in paths {
         let leaves = image.leaves(path).and_then(|leaves| {
@@ -107,7 +110,7 @@ pub fn scalars(image: &Image, paths: &[String]) -> Result<Vec<Scalar>, Failure> 
         match leaves {
             Ok(leaves) => {
                 for leaf in leaves {
-                    if !scalars.iter().any(|known| known.path == leaf.path) {
+                    if seen.insert(leaf.path.clone()) {
                         scalars.push(leaf);
                     }
                 }
@@ -288,6 +291,15 @@ mod tests {
         assert!(matches!(from_json(&json!("NaN")), Ok(Value::Float(v)) if v.is_nan()));
         assert!(from_json(&json!(null)).is_err());
         assert!(from_json(&json!([1])).is_err());
+    }
+
+    #[test]
+    fn scalars_keep_the_first_of_each_leaf_in_order() {
+        let image = Image::open("testdata/fixture.out").unwrap();
+        let paths = ["g_shared.offset", "g_shared", "g_shared.gain"].map(str::to_owned);
+        let scalars = scalars(&image, &paths).unwrap();
+        let paths: Vec<_> = scalars.iter().map(|scalar| scalar.path.as_str()).collect();
+        assert_eq!(paths, ["g_shared.offset", "g_shared.gain"]);
     }
 
     #[test]

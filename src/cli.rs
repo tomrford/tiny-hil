@@ -153,7 +153,12 @@ async fn run(cli: TinyHil) -> Result<Json, Failure> {
 
 /// What `start` would use, and what the daemon is doing.
 async fn status(config: Option<&std::path::Path>) -> Result<Json, Failure> {
-    let settings = match config::load(config, &Overrides::default(), &cwd()?) {
+    let overrides = Overrides {
+        // Match `start` (usage_rs reads UTF-8 env vars and ignores non-UTF-8).
+        dslite: std::env::var(config::DSLITE_VAR).ok().map(PathBuf::from),
+        ..Overrides::default()
+    };
+    let settings = match config::load(config, &overrides, &cwd()?) {
         Ok(settings) => serde_json::to_value(settings).expect("settings serialise"),
         Err(failure) => json!({ "error": failure }),
     };

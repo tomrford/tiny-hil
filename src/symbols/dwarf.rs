@@ -291,8 +291,12 @@ impl<'a, 'data> Builder<'a, 'data> {
                 ),
                 None => String::new(),
             };
-            // Enclosing entries with children, innermost last: (depth, function name).
-            let mut enclosing: Vec<(isize, Option<String>)> = Vec::new();
+            enum Enclosing {
+                Other,
+                Subprogram(Option<String>),
+            }
+            // Enclosing entries with children, innermost last.
+            let mut enclosing: Vec<(isize, Enclosing)> = Vec::new();
             let mut cursor = unit.entries();
             while let Some(entry) = cursor.next_dfs()? {
                 let depth = entry.depth();
@@ -300,19 +304,22 @@ impl<'a, 'data> Builder<'a, 'data> {
                     enclosing.pop();
                 }
                 if entry.tag() == dw::DW_TAG_variable {
-                    let function = enclosing
-                        .iter()
-                        .rev()
-                        .find_map(|(_, function)| function.clone());
+                    let subprogram = enclosing.iter().rev().find_map(|(_, kind)| match kind {
+                        Enclosing::Subprogram(name) => Some(name.as_deref()),
+                        Enclosing::Other => None,
+                    });
                     let external = matches!(
                         entry.attr_value(dw::DW_AT_external),
                         Some(AttributeValue::Flag(true))
                     );
-                    let scope = match function {
-                        Some(function) => Scope::Function {
+                    let scope = match subprogram {
+                        Some(Some(function)) => Scope::Function {
                             file: file.clone(),
-                            function,
+                            function: function.to_owned(),
                         },
+                        // Inside an unnamed subprogram: cannot be named as
+                        // `function::var`, and must not leak as a file static.
+                        Some(None) => continue,
                         None if external => Scope::Global,
                         None => Scope::File { file: file.clone() },
                     };
@@ -323,12 +330,14 @@ impl<'a, 'data> Builder<'a, 'data> {
                     });
                 }
                 if entry.has_children() {
-                    let function = if entry.tag() == dw::DW_TAG_subprogram {
-                        Some(self.name(index, entry)?.unwrap_or_default())
+                    let kind = if entry.tag() == dw::DW_TAG_subprogram {
+                        Enclosing::Subprogram(
+                            self.name(index, entry)?.filter(|name| !name.is_empty()),
+                        )
                     } else {
-                        None
+                        Enclosing::Other
                     };
-                    enclosing.push((depth, function));
+                    enclosing.push((depth, kind));
                 }
             }
         }
@@ -495,7 +504,7 @@ impl<'a, 'data> Builder<'a, 'data> {
                     if child.tag() != dw::DW_TAG_member {
                         continue;
                     }
-                    let Some(field) = self.field(unit, &child)? else {
+                    let Some(field) = self.field(unit, &child, size)? else {
                         continue;
                     };
                     // C11 anonymous members: their fields are the parent's.
@@ -601,19 +610,16 @@ impl<'a, 'data> Builder<'a, 'data> {
 
     /// A struct or union member. Zero-width bitfields only pad, so they are
     /// dropped.
-    fn field(&mut self, unit: usize, entry: &Entry<'data>) -> Result<Option<Field>, SymbolsError> {
+    fn field(
+        &mut self,
+        unit: usize,
+        entry: &Entry<'data>,
+        aggregate_units: Option<u64>,
+    ) -> Result<Option<Field>, SymbolsError> {
         let at = self.section_offset((unit, entry.offset()));
         let name = self.name(unit, entry)?.unwrap_or_default();
-        let mut offset = match entry.attr_value(dw::DW_AT_data_member_location) {
-            None => 0,
-            Some(AttributeValue::Udata(offset)) => offset,
-            // DWARF 2 style: DW_OP_plus_uconst <uleb128>.
-            Some(AttributeValue::Exprloc(expression)) => match expression.0.slice() {
-                [op, uleb @ ..] if *op == dw::DW_OP_plus_uconst.0 => uleb128(uleb),
-                _ => return Err(SymbolsError::BadTypeRef { offset: at }),
-            },
-            Some(_) => return Err(SymbolsError::BadTypeRef { offset: at }),
-        };
+        let offset = member_location(entry.attr_value(dw::DW_AT_data_member_location))
+            .ok_or(SymbolsError::BadTypeRef { offset: at })?;
         let ty = self.type_of(unit, entry)?;
         let constant = |name| entry.attr_value(name).and_then(|value| value.udata_value());
         let Some(bit_size) = constant(dw::DW_AT_bit_size) else {
@@ -628,28 +634,35 @@ impl<'a, 'data> Builder<'a, 'data> {
             return Ok(None);
         }
         let unit_bits = u64::from(self.unit_bits);
-        let storage_units = constant(dw::DW_AT_byte_size).unwrap_or(self.built(ty).size);
-        let storage_bits = storage_units * unit_bits;
-        if storage_bits == 0 || storage_bits > 64 {
-            return Err(SymbolsError::BadBitfield { offset: at });
-        }
-        let lsb = if let Some(data_bit_offset) = constant(dw::DW_AT_data_bit_offset) {
-            // DWARF 4: bits from the start of the aggregate. Normalised to
-            // the storage unit holding the field.
-            let storage = data_bit_offset / storage_bits;
-            offset = storage * storage_units;
-            data_bit_offset - storage * storage_bits
-        } else if let Some(bit_offset) = constant(dw::DW_AT_bit_offset) {
-            // DWARF 2/3: bits from the most significant bit of the storage.
-            storage_bits
-                .checked_sub(bit_offset.saturating_add(bit_size))
-                .ok_or(SymbolsError::BadBitfield { offset: at })?
-        } else {
-            0
-        };
-        if lsb + bit_size > storage_bits {
-            return Err(SymbolsError::BadBitfield { offset: at });
-        }
+        let bad = || SymbolsError::BadBitfield { offset: at };
+        let (offset, lsb, storage_units) =
+            if let Some(data_bit_offset) = constant(dw::DW_AT_data_bit_offset) {
+                data_bit_layout(data_bit_offset, bit_size, unit_bits, aggregate_units)
+                    .ok_or_else(bad)?
+            } else {
+                let storage_units = constant(dw::DW_AT_byte_size).unwrap_or(self.built(ty).size);
+                let storage_bits = storage_units * unit_bits;
+                if storage_bits == 0 || storage_bits > 64 {
+                    return Err(bad());
+                }
+                let lsb = match constant(dw::DW_AT_bit_offset) {
+                    // DWARF 2/3: bits from the most significant bit of the storage.
+                    Some(bit_offset) => storage_bits
+                        .checked_sub(bit_offset.saturating_add(bit_size))
+                        .ok_or_else(bad)?,
+                    None => 0,
+                };
+                if lsb + bit_size > storage_bits
+                    || aggregate_units.is_some_and(|agg| {
+                        offset
+                            .checked_add(storage_units)
+                            .is_none_or(|end| end > agg)
+                    })
+                {
+                    return Err(bad());
+                }
+                (offset, lsb, storage_units)
+            };
         // Both fit in 64 bits, checked above.
         Ok(Some(Field {
             name,
@@ -744,6 +757,41 @@ fn uleb128(bytes: &[u8]) -> u64 {
     value
 }
 
+/// Where a member starts, in units from the start of its aggregate.
+fn member_location(value: Option<AttributeValue<Reader<'_>>>) -> Option<u64> {
+    match value {
+        None => Some(0),
+        // DWARF 2 style: DW_OP_plus_uconst <uleb128>.
+        Some(AttributeValue::Exprloc(expression)) => match expression.0.slice() {
+            [op, uleb @ ..] if *op == dw::DW_OP_plus_uconst.0 => Some(uleb128(uleb)),
+            _ => None,
+        },
+        Some(value) => value.udata_value(),
+    }
+}
+
+/// A DWARF 4 bitfield, placed by bits from the start of its aggregate, as
+/// (offset, lsb, storage units) over the fewest whole units holding its
+/// bits. `DW_AT_byte_size` may be absent here, and the declared type's size
+/// can reach past the end of the aggregate, so neither is used. When the
+/// aggregate declares a size, the covered units must stay within it.
+fn data_bit_layout(
+    data_bit_offset: u64,
+    bit_size: u64,
+    unit_bits: u64,
+    aggregate_units: Option<u64>,
+) -> Option<(u64, u64, u64)> {
+    let first = data_bit_offset / unit_bits;
+    let last = (data_bit_offset.checked_add(bit_size)? - 1) / unit_bits;
+    let storage = last - first + 1;
+    if aggregate_units.is_some_and(|agg| last >= agg) {
+        return None;
+    }
+    let lsb = data_bit_offset - first * unit_bits;
+    let storage_bits = storage.checked_mul(unit_bits).filter(|&bits| bits <= 64)?;
+    (lsb + bit_size <= storage_bits).then_some((first, lsb, storage))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -807,6 +855,43 @@ mod tests {
         // Without a directory, what the compiler recorded.
         assert_eq!(unit_file(None, "../src/a.c"), "../src/a.c");
         assert_eq!(unit_file(None, "a.c"), "a.c");
+    }
+
+    #[test]
+    fn member_locations_take_any_unsigned_form() {
+        for value in [
+            AttributeValue::Data1(4),
+            AttributeValue::Data2(4),
+            AttributeValue::Data4(4),
+            AttributeValue::Data8(4),
+            AttributeValue::Udata(4),
+            AttributeValue::Exprloc(gimli::Expression(EndianSlice::new(
+                &[dw::DW_OP_plus_uconst.0, 4],
+                LittleEndian,
+            ))),
+        ] {
+            assert_eq!(member_location(Some(value)), Some(4), "{value:?}");
+        }
+        assert_eq!(member_location(None), Some(0));
+        assert_eq!(member_location(Some(AttributeValue::Sdata(-1))), None);
+    }
+
+    #[test]
+    fn data_bit_offsets_cover_only_the_field() {
+        // C2000, 16-bit units. A `long : 4` in the last word of a 3-word
+        // struct: its declared type's two words would reach past the end.
+        assert_eq!(data_bit_layout(36, 4, 16, Some(3)), Some((2, 4, 1)));
+        // Crossing past the end of the 3-word struct (bits 47..49) is rejected.
+        assert_eq!(data_bit_layout(47, 2, 16, Some(3)), None);
+        // Same check on 8-bit units (bits 23..25 in a 3-byte struct).
+        assert_eq!(data_bit_layout(23, 2, 8, Some(3)), None);
+        assert_eq!(data_bit_layout(22, 2, 8, Some(3)), Some((2, 6, 1)));
+        // Packed across a word boundary.
+        assert_eq!(data_bit_layout(12, 8, 16, Some(2)), Some((0, 12, 2)));
+        assert_eq!(data_bit_layout(0, 64, 16, Some(4)), Some((0, 0, 4)));
+        // More than 64 bits of storage, or past the end of the address space.
+        assert_eq!(data_bit_layout(8, 64, 16, None), None);
+        assert_eq!(data_bit_layout(u64::MAX, 1, 16, None), None);
     }
 
     #[test]
