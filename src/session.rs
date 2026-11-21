@@ -26,6 +26,7 @@ use crate::error::{Failure, Kind};
 use crate::plan::Planner;
 use crate::scheduler::{DEFAULT_LIMIT, Scheduler};
 use crate::signals::{self, Signals};
+use crate::sim;
 use crate::symbols::{Image, Write};
 
 /// Spawning DSLite, connecting, reading and writing memory, and other
@@ -64,6 +65,7 @@ impl Session {
     pub async fn start(settings: Settings, progress: &dyn Fn(&str)) -> Result<Self, Failure> {
         settings.check_files()?;
         let (image, defaults) = check_image(&settings)?;
+        refuse_sim(&settings)?;
         let dslite = settings.dslite.clone().expect("check_files found DSLite");
         let stamp = stamp(&settings.program);
 
@@ -317,8 +319,8 @@ impl Session {
     }
 }
 
-/// Reads the program and checks `run_to` and the defaults against it,
-/// everything about the image that can fail before the probe is touched.
+/// Reads the program and checks `run_to`, the defaults and `[sim]` against
+/// it, everything about the image that can fail before the probe is touched.
 pub fn check_image(settings: &Settings) -> Result<(Image, Vec<(String, Write)>), Failure> {
     let image = Image::open(&settings.program)?;
     if image.functions.binary_search(&settings.run_to).is_err() {
@@ -332,7 +334,23 @@ pub fn check_image(settings: &Settings) -> Result<(Image, Vec<(String, Write)>),
         ));
     }
     let defaults = signals::encode(&image, &settings.defaults)?;
+    if let Some(sim) = &settings.sim {
+        sim::check(&image, sim)?;
+    }
     Ok((image, defaults))
+}
+
+/// Fails if the settings have a `[sim]` table, which cannot run yet, so it
+/// is never silently ignored. The CLI calls it after [`check_image`], so
+/// `start` still reports what is wrong with a `[sim]` table.
+pub fn refuse_sim(settings: &Settings) -> Result<(), Failure> {
+    match settings.sim {
+        Some(_) => Err(Failure::new(
+            Kind::Unavailable,
+            "[sim] configuration is valid, but running simulations is not implemented yet",
+        )),
+        None => Ok(()),
+    }
 }
 
 /// What DSLite last said about the core.

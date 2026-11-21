@@ -240,6 +240,16 @@ fn types_keep_names_and_qualifiers() {
     );
     let gain = image.ty(lookup(image, "g_shared.gain").ty);
     assert_eq!(gain.kind, TypeKind::Base(Encoding::Float));
+    // const is on the elements of g_table; a pointer to const is not
+    // itself const.
+    for (path, is_const) in [
+        ("g_table[3]", true),
+        ("g_block.count", false),
+        ("g_plain.ptr", false),
+    ] {
+        assert_eq!(lookup(image, path).is_const, is_const, "{path}");
+    }
+    assert!(scalar(image, "g_table[0]").is_const);
 }
 
 #[test]

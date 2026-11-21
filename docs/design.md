@@ -120,6 +120,14 @@ enough to close slow loops for testing software logic, never a substitute
 for an accurate plant. Faster or more accurate plants belong on the target.
 Options are in [simulation-options.md](simulation-options.md).
 
+`[sim]` names one model and binds its variables to C paths: inputs read
+before each tick, outputs written after it. `start` checks the table
+against the image whatever runs the model, so a bad binding fails before
+the probe is touched, and model names are valid in both C and Rhai.
+Outputs cannot be `const`, since every write to flash would fail, or share
+a bit with another output, since two writers of one bit undo each other on
+every tick.
+
 ## Licensing and naming
 
 - **Own code:** MIT. No TI code, `.ccxml` files or device XMLs are copied or

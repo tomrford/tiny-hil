@@ -93,6 +93,9 @@ pub struct Location {
     pub address: u64,
     pub ty: TypeId,
     pub bits: Option<BitField>,
+    /// Whether the value is `const`: its own type is, or a struct or array
+    /// it sits in. Such values usually live in flash.
+    pub is_const: bool,
 }
 
 impl Image {
@@ -177,6 +180,7 @@ impl Image {
             address: variable.address,
             ty,
             bits: None,
+            is_const: self.ty(ty).qualifiers.is_const,
         };
         for step in &parsed.steps {
             let ty = self.ty(location.ty);
@@ -231,6 +235,7 @@ impl Image {
                     location.ty = elem;
                 }
             }
+            location.is_const |= self.ty(location.ty).qualifiers.is_const;
         }
         Ok(location)
     }
@@ -253,6 +258,7 @@ impl Image {
                             address: location.address + field.offset,
                             ty: field.ty,
                             bits: field.bits,
+                            is_const: location.is_const || self.ty(field.ty).qualifiers.is_const,
                         },
                         leaves,
                     );
@@ -267,6 +273,7 @@ impl Image {
                             address: location.address + index * stride,
                             ty: elem,
                             bits: None,
+                            is_const: location.is_const || self.ty(elem).qualifiers.is_const,
                         },
                         leaves,
                     );
@@ -343,6 +350,52 @@ mod tests {
             "{err}"
         );
         assert!(image.lookup("f::shared").is_ok());
+    }
+
+    /// `const struct cfg_t g_cfg` and `const struct cfg_t g_cfgs[2]`: DWARF
+    /// puts `const` on the struct, not on its members.
+    #[test]
+    fn const_reaches_members_and_elements() {
+        let cfg = Type {
+            name: Some("cfg_t".to_owned()),
+            size: 1,
+            qualifiers: Qualifiers {
+                is_const: true,
+                is_volatile: false,
+            },
+            kind: TypeKind::Struct(vec![Field {
+                name: "gain".to_owned(),
+                offset: 0,
+                ty: TypeId(0),
+                bits: None,
+            }]),
+        };
+        let cfgs = Type {
+            name: None,
+            size: 2,
+            qualifiers: Qualifiers::default(),
+            kind: TypeKind::Array {
+                elem: TypeId(1),
+                len: Some(2),
+            },
+        };
+        let image = image(
+            vec![
+                variable("g_cfg", Scope::Global, Ok(TypeId(1))),
+                variable("g_cfgs", Scope::Global, Ok(TypeId(2))),
+                variable("g_var", Scope::Global, Ok(TypeId(0))),
+            ],
+            vec![base(1), cfg, cfgs],
+        );
+        for path in ["g_cfg.gain", "g_cfgs[1].gain"] {
+            assert!(image.lookup(path).unwrap().is_const, "{path}");
+            assert!(image.resolve(path).unwrap().is_const, "{path}");
+        }
+        assert!(!image.lookup("g_cfgs").unwrap().is_const);
+        assert!(!image.resolve("g_var").unwrap().is_const);
+        let leaves = image.leaves("g_cfgs").unwrap();
+        assert_eq!(leaves.len(), 2);
+        assert!(leaves.iter().all(|leaf| leaf.is_const));
     }
 
     #[test]

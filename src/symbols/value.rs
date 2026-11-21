@@ -77,6 +77,8 @@ pub struct Scalar {
     pub bits: Option<BitField>,
     /// The enumerators of an enum type; `None` for other types.
     pub enumerators: Option<Vec<Enumerator>>,
+    /// See [`Location::is_const`].
+    pub is_const: bool,
     unit_bits: u32,
 }
 
@@ -160,6 +162,7 @@ impl Image {
             repr,
             bits: location.bits,
             enumerators,
+            is_const: location.is_const,
             unit_bits: self.unit_bits,
         })
     }
@@ -228,15 +231,22 @@ impl Scalar {
             Repr::Unsigned(width) => self.integer(0, (1i128 << width) - 1, width, value)?,
             Repr::Float32 | Repr::Float64 => self.float(value)?,
         };
-        let mut owned = mask(self.units as u32 * self.unit_bits);
         if let Some(bits) = self.bits {
-            owned = mask(bits.size) << bits.offset;
             raw <<= bits.offset;
         }
         Ok(Write {
             address: self.address,
             units: self.split(raw),
-            mask: self.split(owned),
+            mask: self.mask(),
+        })
+    }
+
+    /// The bits of each unit from `address` that the value owns: all of
+    /// them, or a bitfield's.
+    pub fn mask(&self) -> Vec<u64> {
+        self.split(match self.bits {
+            Some(bits) => mask(bits.size) << bits.offset,
+            None => mask(self.units as u32 * self.unit_bits),
         })
     }
 
@@ -366,6 +376,7 @@ mod tests {
             repr,
             bits,
             enumerators: None,
+            is_const: false,
             unit_bits: 16,
         }
     }

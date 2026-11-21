@@ -64,9 +64,10 @@ Rough working list for early development.
 - [ ] `wait` (with simulation) semantics: condition syntax, poll rate, timeout output.
       Rhai is the shortlisted expression language
       ([docs/simulation-options.md](docs/simulation-options.md)).
-- [ ] Simulation model in `tiny-hil.toml`: blocks vs expressions, tick
-      rate, which signals it owns. Shortlist: Rhai models and Simulink
-      FMUs; check a real FMU first
+- [ ] Run `[sim]`: the table and its checks against the image are in
+      place, but `start` refuses it until a backend runs the model. Rhai
+      scripts first; Simulink FMUs would be another backend key beside
+      `script`; check a real FMU first
       ([docs/simulation-options.md](docs/simulation-options.md)).
 - [ ] Planner, low priority: firmware using TI's bitfield headers places
       peripheral register structures in sections with `#pragma

@@ -34,6 +34,7 @@ fn daemon_reads_large_settings_from_stdin() {
         boot_timeout: Duration::from_secs(5),
         idle_timeout: Duration::from_secs(60),
         defaults,
+        sim: None,
     };
     let payload = serde_json::to_vec(&settings).unwrap();
     assert!(payload.len() > 40_000, "payload len = {}", payload.len());
