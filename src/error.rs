@@ -61,6 +61,9 @@ pub enum Kind {
     Halted,
     /// The daemon process or its socket.
     Daemon,
+    /// The running daemon is another version of tiny-hil. `start`
+    /// replaces it.
+    Version,
     /// A command reserved for later.
     Unavailable,
 }
@@ -70,7 +73,12 @@ impl Kind {
     /// be carried out.
     pub fn exit_code(self) -> i32 {
         match self {
-            Self::Busy | Self::Target | Self::Lost | Self::Halted | Self::Daemon => 2,
+            Self::Busy
+            | Self::Target
+            | Self::Lost
+            | Self::Halted
+            | Self::Daemon
+            | Self::Version => 2,
             _ => 1,
         }
     }

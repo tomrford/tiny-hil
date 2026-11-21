@@ -53,11 +53,6 @@ Rough working list for early development.
 - [ ] `set` on a `const`-qualified variable is not refused up front; in
       flash it presumably fails at DSLite as `target` (exit 2) rather than
       `value` (exit 1). `Qualifiers::is_const` is already parsed.
-- [ ] The version is written twice, in `Cargo.toml` and in `cli.rs`
-      (`version = "0.1.0"`).
-- [ ] `status` does not report the daemon's version, so a CLI rebuilt
-      while an older daemon runs gets "unreadable request" after a
-      protocol change, with nothing saying why.
 - [ ] Poll the target's state in the daemon (with simulation, which needs
       to know when the target halts anyway), and have `get` and `set` read
       the polled state instead of asking `isHalted` after each access.

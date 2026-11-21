@@ -14,8 +14,12 @@
 //! exiting, every command fails with [`Kind::Busy`].
 //!
 //! Connections carry one JSON request line and one JSON reply line, and are
-//! served concurrently: `status`, `get` and `set` share access to the
-//! session and scheduler, while `restart` and `stop` take an exclusive
+//! served concurrently. Each request carries the CLI's version, and the
+//! daemon refuses one from another version with [`Kind::Version`], except
+//! `stop` and `status`: `start` must be able to stop any older daemon, and
+//! `status` reports the daemon's version. Their shape (`{"cmd": "stop"}`,
+//! `{"cmd": "status"}`) and the reply envelope stay fixed across versions.
+//! `status`, `get` and `set` share access to the session and scheduler, while `restart` and `stop` take an exclusive
 //! lifecycle lock so no request overlaps a reset or shutdown. Like DSLite's
 //! own websocket, the port is open to every local user.
 //!
@@ -228,9 +232,46 @@ fn not_running(err: &io::Error) -> bool {
     )
 }
 
-async fn exchange(stream: TcpStream, request: &Request, dir: &Path) -> Result<Json, Failure> {
-    let mut line = serde_json::to_string(request).expect("requests serialise");
+/// A request as sent: tagged with this build's version.
+fn request_line(request: &Request) -> String {
+    let mut json = serde_json::to_value(request).expect("requests serialise");
+    json["version"] = json!(crate::VERSION);
+    let mut line = json.to_string();
     line.push('\n');
+    line
+}
+
+/// The request in `line`, if it comes from this version of tiny-hil or is
+/// one every version must answer.
+fn parse_request(line: &str) -> Result<Request, Failure> {
+    let unreadable = |err: serde_json::Error| {
+        Failure::new(
+            Kind::Daemon,
+            format!(
+                "unreadable request: {err}; if tiny-hil was rebuilt since `start`, run \
+                 `tiny-hil start` to replace the daemon"
+            ),
+        )
+    };
+    let json: Json = serde_json::from_str(line).map_err(unreadable)?;
+    let version = json["version"].as_str();
+    let any_version = matches!(json["cmd"].as_str(), Some("stop" | "status"));
+    if !any_version && version != Some(crate::VERSION) {
+        return Err(Failure::new(
+            Kind::Version,
+            format!(
+                "the running daemon is tiny-hil {}, this is tiny-hil {}: run `tiny-hil start` \
+                 to replace it",
+                crate::VERSION,
+                version.unwrap_or("of an older version")
+            ),
+        ));
+    }
+    serde_json::from_value(json).map_err(unreadable)
+}
+
+async fn exchange(stream: TcpStream, request: &Request, dir: &Path) -> Result<Json, Failure> {
+    let line = request_line(request);
     let (receiver, mut sender) = stream.into_split();
     // If the daemon already sent `busy` and shut down while we were writing a
     // large request, still read the reply before surfacing the write error.
@@ -669,12 +710,9 @@ async fn answer<T: Target>(
             if !matches!(read, Ok(Ok(1..))) {
                 return;
             }
-            match serde_json::from_str::<Request>(&line) {
+            match parse_request(&line) {
                 Ok(request) => handle(request, target, lifecycle, exit_tx).await,
-                Err(err) => Err(Failure::new(
-                    Kind::Daemon,
-                    format!("unreadable request: {err}"),
-                )),
+                Err(failure) => Err(failure),
             }
         }
     };
@@ -792,6 +830,48 @@ mod tests {
         assert!(serde_json::from_str::<Progress>(&reply).is_err());
     }
 
+    #[test]
+    fn requests_from_another_version_are_refused_but_stop_and_status() {
+        let get = Request::Get {
+            paths: vec!["g_block.count".to_owned()],
+        };
+        assert_eq!(parse_request(&request_line(&get)).unwrap(), get);
+        for (line, kind) in [
+            (r#"{"cmd":"get","paths":["a"]}"#, Some(Kind::Version)),
+            (
+                r#"{"cmd":"get","paths":["a"],"version":"0.0.1"}"#,
+                Some(Kind::Version),
+            ),
+            (r#"{"cmd":"stop"}"#, None),
+            (r#"{"cmd":"status","version":"0.0.1"}"#, None),
+            (r#"{"cmd":"frobnicate"}"#, Some(Kind::Version)),
+            (r#"not json"#, Some(Kind::Daemon)),
+        ] {
+            let result = parse_request(line);
+            assert_eq!(
+                result.as_ref().err().map(|f| f.kind),
+                kind,
+                "{line}: {result:?}"
+            );
+        }
+        let failure =
+            parse_request(r#"{"cmd":"get","paths":["a"],"version":"0.0.1"}"#).unwrap_err();
+        assert!(
+            failure.message.contains("this is tiny-hil 0.0.1"),
+            "{failure}"
+        );
+        let failure = parse_request(&format!(
+            r#"{{"cmd":"frobnicate","version":"{}"}}"#,
+            crate::VERSION
+        ))
+        .unwrap_err();
+        assert_eq!(failure.kind, Kind::Daemon);
+        assert!(
+            failure.message.contains("run `tiny-hil start`"),
+            "{failure}"
+        );
+    }
+
     #[tokio::test]
     async fn a_daemon_that_is_not_serving_is_busy() {
         let dir = std::env::temp_dir().join(format!("tiny-hil-busy-{}", std::process::id()));
@@ -823,10 +903,7 @@ mod tests {
             let (receiver, mut sender) = stream.into_split();
             let mut line = String::new();
             BufReader::new(receiver).read_line(&mut line).await.unwrap();
-            assert_eq!(
-                serde_json::from_str::<Request>(&line).unwrap(),
-                Request::Stop
-            );
+            assert_eq!(parse_request(&line).unwrap(), Request::Stop);
             sender
                 .write_all(b"{\"ok\":{\"stopped\":true}}\n")
                 .await
@@ -1128,8 +1205,11 @@ mod tests {
             .await
             .unwrap();
         let entered = target.entered.notified();
+        let huge = Request::Get {
+            paths: vec!["huge".to_owned()],
+        };
         stalled
-            .write_all(b"{\"cmd\":\"get\",\"paths\":[\"huge\"]}\n")
+            .write_all(request_line(&huge).as_bytes())
             .await
             .unwrap();
         entered.await;

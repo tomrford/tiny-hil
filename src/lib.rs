@@ -11,3 +11,6 @@ pub mod session;
 pub mod signals;
 pub mod sim;
 pub mod symbols;
+
+/// This build's version, which the CLI and the daemon must share.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

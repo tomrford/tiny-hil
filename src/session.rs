@@ -307,6 +307,7 @@ impl Session {
         )
         .await??;
         Ok(json!({
+            "version": crate::VERSION,
             "program": self.settings.program,
             "ccxml": self.settings.ccxml,
             "config": self.settings.file,

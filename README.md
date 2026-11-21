@@ -95,6 +95,8 @@ failed. Error kinds worth branching on:
 - `lost`: DSLite stopped answering or went away, and the daemon has
   exited. Run `start` again.
 - `busy`: the daemon is starting or exiting. Try again.
+- `version`: the running daemon is another version of tiny-hil, as after
+  installing a new one. Run `start` again. `status` shows both versions.
 
 ### Writing values
 

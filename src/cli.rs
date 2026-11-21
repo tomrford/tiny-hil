@@ -16,7 +16,7 @@ use crate::{session, signals};
 
 /// Drive firmware on a C2000 target over its debug probe
 #[derive(Debug, Cli)]
-#[usage(bin = "tiny-hil", version = "0.1.0")]
+#[usage(bin = "tiny-hil", version)]
 pub struct TinyHil {
     /// Config file [default: tiny-hil.toml here or in a parent directory]
     #[usage(long, global, value_name = "FILE")]
@@ -162,6 +162,7 @@ async fn status(config: Option<&std::path::Path>) -> Result<Json, Failure> {
         Err(failure) => (json!({ "error": failure }), Json::Null),
     };
     Ok(json!({
+        "version": crate::VERSION,
         "settings": settings,
         "runtime_dir": runtime_dir,
         "daemon": daemon,
