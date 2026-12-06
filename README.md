@@ -6,9 +6,11 @@ channel. A CLI boots the target, then reads and writes the firmware's own C
 variables over JTAG while it runs.
 
 Status: alpha. The CLI and daemon have run against real firmware on a
-board under Windows, where start, restart, defaults, get, set and the idle
-exit all work; macOS and Linux hosts are not yet checked. Why it is built
-this way is in [docs/design.md](docs/design.md), and open points are in
+board under Windows, where `start`, `restart`, defaults, `get`, `set` and
+the idle exit all work; `[sim]` is host-tested only so far, and macOS and
+Linux hosts are not yet checked. Why it is built this way is in
+[docs/design.md](docs/design.md), probe measurements in
+[docs/access-findings.md](docs/access-findings.md), and open points in
 [TODO.md](TODO.md).
 
 ## Requirements
@@ -248,10 +250,10 @@ CI builds, lints and tests on Linux and Windows.
 The fixture in `testdata` is rebuilt with `build.sh`, which needs TI's
 C2000 compiler on `PATH`.
 
-Hardware measurements are in [docs/access-findings.md](docs/access-findings.md)
-(probe access) and [docs/symbols-findings.md](docs/symbols-findings.md)
-(DWARF symbols). Hardware checks are written for a question, run, and
-deleted; only their results stay, in `docs/`.
+Probe-access measurements are in
+[docs/access-findings.md](docs/access-findings.md). Hardware checks are
+written for a question, run, and deleted; only their results stay, in
+`docs/`.
 
 ## Disclaimer
 

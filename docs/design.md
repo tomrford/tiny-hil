@@ -29,8 +29,8 @@ real; only the inputs the user chooses to override change.
   tiny-hil. Firmware that writes the same variables as a test is a test
   setup error, not something tiny-hil guards against.
 - **Scripts are shell scripts.** Tests are bash or PowerShell against a CLI
-  that prints JSON for every command. A blocking `wait` for conditions comes
-  with simulation.
+  that prints JSON for every command. A blocking `wait` for conditions is
+  planned.
 - **One image per daemon.** The `.out` and `.ccxml` given to `start` are
   fixed for the daemon's life, so every name means the same variable and
   resolved locations never go stale. `restart` is soft: it reboots that
@@ -51,10 +51,9 @@ real; only the inputs the user chooses to override change.
   `analysis`), `common` and `c2000` runs from anywhere, 359 MB for C2000
   over XDS110, but DSLite is not bundled or redistributed.
 - **Symbols from DWARF, raw memory access.** DSLite's expression evaluator
-  never answers for floats and cannot reach function statics
-  ([symbols-findings.md](symbols-findings.md)), so tiny-hil resolves names
-  from the image's DWARF and reads and writes memory by address. It uses
-  neither the evaluator nor breakpoints.
+  never answers for floats and cannot reach function statics, so tiny-hil
+  resolves names from the image's DWARF and reads and writes memory by
+  address. It uses neither the evaluator nor breakpoints.
 - **DSLite is named, never searched for.** `start --dslite` or
   `TINY_HIL_DSLITE` names the executable. Installs can be anywhere, `PATH`
   can hold an older DSLite without the scripting API, and a toolchain
@@ -107,7 +106,7 @@ queue instead of handing requests straight to DSLite:
   work already sent, not for bulk traffic still queued, and accesses
   arriving together share requests.
 
-The serial CLI barely needs this; simulation will, and its traffic and the
+The serial CLI barely needs this; simulation does, and its traffic and the
 CLI's are meant to be planned together. Layout is still the biggest lever,
 and it is the firmware's: variables next to each other cost one request.
 
@@ -118,7 +117,6 @@ tick reads the firmware's outputs, steps the model and writes its inputs.
 Over the probe this runs at tens to a couple of hundred hertz with jitter:
 enough to close slow loops for testing software logic, never a substitute
 for an accurate plant. Faster or more accurate plants belong on the target.
-Options are in [simulation-options.md](simulation-options.md).
 
 `[sim]` names one model and binds its variables to C paths: inputs read
 before each tick, outputs written after it. `start` checks the table

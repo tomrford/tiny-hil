@@ -53,29 +53,24 @@ Rough working list for early development.
 - [ ] `set` on a `const`-qualified variable is not refused up front; in
       flash it presumably fails at DSLite as `target` (exit 2) rather than
       `value` (exit 1). `Qualifiers::is_const` is already parsed.
-- [ ] Poll the target's state in the daemon (with simulation, which needs
-      to know when the target halts anyway), and have `get` and `set` read
+- [ ] Poll the target's state in the daemon, and have `get` and `set` read
       the polled state instead of asking `isHalted` after each access.
-- [ ] `wait` (with simulation) semantics: condition syntax, poll rate, timeout output.
-      Rhai is the shortlisted expression language
-      ([docs/simulation-options.md](docs/simulation-options.md)).
+- [ ] `wait` semantics: condition syntax (Rhai), poll rate, timeout output.
 - [ ] Simulation on the bench: the tick period and jitter on Windows
       (its default timer resolution is about 15.6 ms, so a 20 ms period
       may run at about 31 ms; `status` shows it), `get` latency with the
       simulation running, and what `period = "0s"` reaches.
 - [ ] Other model backends: Simulink FMUs, or a JSON-lines subprocess,
-      as another key beside `script` in `[sim]`; check a real FMU first
-      ([docs/simulation-options.md](docs/simulation-options.md)).
+      as another key beside `script` in `[sim]`; check a real FMU first.
 - [ ] Planner, low priority: firmware using TI's bitfield headers places
       peripheral register structures in sections with `#pragma
       DATA_SECTION`. If those come out allocated, the planner reads through
-      gaps between registers. The current target firmware uses driverlib's
-      address macros (no register variables), so this only matters for
-      other users; check on an image that uses the headers.
+      gaps between registers. Driverlib-based firmware uses address macros
+      (no register variables); check on an image that uses the headers.
 - [ ] Plan simulation and CLI accesses together: today only the top
       priority is planned at once, so a `get` never shares a request with
       waiting sim reads. Plan every waiting access, and use priority only
-      to choose the next request. Do it with simulation.
+      to choose the next request.
 - [ ] Scheduler on hardware (production image, running): 563-scalar
       struct 40 ms at the 5 ms limit, 34 ms at 20 ms (the floor is 33);
       200 scattered paths (39 requests, 1636 words) 136 ms at 5 ms, 105 at
