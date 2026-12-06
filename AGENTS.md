@@ -28,9 +28,8 @@ help them discover symbol names or types.
 
 - Why things are built as they are: `docs/design.md`. What users see:
   `README.md`. How the code works: the module docs (`//!`) in `src/`.
-  Hardware results in `docs/`; open points in `TODO.md`.
+  Hardware results in `docs/`.
 - Keep docs to reasons and user-facing behaviour, and describe mechanics in
-  module docs next to the code, so the two cannot drift apart. Delete
-  finished items from `TODO.md` rather than ticking them.
+  module docs next to the code, so the two cannot drift apart.
 - Before committing: `cargo test`, `cargo clippy -- -D warnings`,
   `cargo fmt --check`.

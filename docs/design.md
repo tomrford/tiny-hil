@@ -2,7 +2,7 @@
 
 Why tiny-hil is built the way it is. What it does for a user is in the
 [README](../README.md); how each part works is in its module docs (`//!`)
-in `src/`; open points are in [TODO.md](../TODO.md).
+in `src/`.
 
 Built first and only for C28x (F280049C over XDS110). Other TI families, and
 other vendors, are reconsidered once the CLI and its workflow are proven.

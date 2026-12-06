@@ -9,9 +9,8 @@ Status: alpha. The CLI and daemon have run against real firmware on a
 board under Windows, where `start`, `restart`, defaults, `get`, `set` and
 the idle exit all work; `[sim]` is host-tested only so far, and macOS and
 Linux hosts are not yet checked. Why it is built this way is in
-[docs/design.md](docs/design.md), probe measurements in
-[docs/access-findings.md](docs/access-findings.md), and open points in
-[TODO.md](TODO.md).
+[docs/design.md](docs/design.md), and probe measurements are in
+[docs/access-findings.md](docs/access-findings.md).
 
 ## Requirements
 
