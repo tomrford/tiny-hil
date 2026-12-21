@@ -41,14 +41,14 @@ overwrite a firmware update to the same word.
 
 ## Handle failures
 
-Except for `--help` and `--version`, stdout is one JSON document, even
+Except for help and version output, stdout is one JSON document, even
 on failure. Progress goes to stderr. Exit 0 means success, 1 means an
 invalid request or missing daemon, and 2 means a target or daemon failure.
 
 - On a probe read failure, `get` puts successful values in `error.values`
   and affected paths in `error.errors`.
-- On a write failure, `set` lists successful paths in `error.written` and
-  failed ones in `error.errors`. Empty lists are omitted.
+- For per-path write failures, `set` lists failed paths in `error.errors`
+  and any successes in `error.written`. A timeout can leave writes unconfirmed.
 
 Use `error.kind` to decide how to recover.
 
