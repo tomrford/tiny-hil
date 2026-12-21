@@ -630,10 +630,11 @@ async fn reporting<T>(
     loop {
         tokio::select! {
             output = &mut work => {
-                // DSLite sends its events before the reply that ends the
-                // work, so one may still be queued: show what is ready now.
+                // The reply can arrive with warnings still queued. This pass
+                // is bounded, so don't mistake a Tokio budget yield for an
+                // empty queue.
                 for _ in 0..at_end {
-                    match events.next().now_or_never() {
+                    match tokio::task::unconstrained(events.next()).now_or_never() {
                         Some(Some(event)) => report(&event),
                         _ => break,
                     }
@@ -831,7 +832,12 @@ mod tests {
         second.send(status("warning", "last in its queue")).unwrap();
         let lines = std::cell::RefCell::new(Vec::new());
         let progress = |line: &str| lines.borrow_mut().push(line.to_owned());
-        reporting(async {}, [first_rx, second_rx], &progress).await;
+        // A DSLite reply, unlike an empty future, uses Tokio's task budget.
+        let (reply, work) = tokio::sync::oneshot::channel();
+        reply.send(()).unwrap();
+        reporting(work, [first_rx, second_rx], &progress)
+            .await
+            .unwrap();
         assert_eq!(*lines.borrow(), ["warning: last in its queue"]);
     }
 
