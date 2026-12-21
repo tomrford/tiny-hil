@@ -5,11 +5,12 @@ runs on a real development board, and the on-board debug probe is the I/O
 channel. A CLI boots the target, then reads and writes the firmware's own C
 variables over JTAG while it runs.
 
-Status: alpha. The CLI and daemon have run against real firmware on a
-board under Windows, where `start`, `restart`, defaults, `get`, `set` and
-the idle exit all work; `[sim]` is host-tested only so far, and macOS and
-Linux hosts are not yet checked. Why it is built this way is in
-[docs/design.md](docs/design.md), and probe measurements are in
+Status: alpha. The CLI and daemon have run on Windows with an F280049C
+and on macOS (Apple silicon) with an F2800137. The
+[macOS bench test](https://github.com/tomrford/tiny-hil/issues/3#issuecomment-7892397662)
+also ran `[sim]` against firmware in RAM. Linux still needs a bench test.
+Why it is built this way is in [docs/design.md](docs/design.md), and
+probe measurements are in
 [docs/access-findings.md](docs/access-findings.md).
 
 ## Requirements
