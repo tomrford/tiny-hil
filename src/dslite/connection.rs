@@ -32,7 +32,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub const NO_ARGS: [(); 0] = [];
 
 /// Events buffered per subscriber before the slowest one starts losing them.
-const EVENT_BUFFER: usize = 64;
+pub const EVENT_BUFFER: usize = 64;
 
 /// An unsolicited message, such as `targetState.changed` or `gelOutput`.
 #[derive(Clone, Debug, PartialEq)]
