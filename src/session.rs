@@ -21,14 +21,14 @@ use std::path::PathBuf;
 use std::pin::pin;
 use std::time::{Duration, SystemTime};
 
-use futures_util::{StreamExt, stream};
+use futures_util::{FutureExt, StreamExt, stream};
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::watch;
 use tokio::time::{Instant, interval_at, timeout};
 
 use crate::config::Settings;
-use crate::dslite::{self, Core, Debugger, Event, Process, Version};
+use crate::dslite::{self, Core, Debugger, EVENT_BUFFER, Event, Process, Version};
 use crate::error::{Failure, Kind, PathError};
 use crate::plan::Planner;
 use crate::scheduler::{DEFAULT_LIMIT, Scheduler};
@@ -589,13 +589,18 @@ fn stamp(path: &std::path::Path) -> Option<(u64, SystemTime)> {
     Some((metadata.len(), metadata.modified().ok()?))
 }
 
-/// Runs `work`, passing DSLite's `progress.update` events to `progress`
+/// Runs `work`, passing DSLite's `progress.update` events and its warnings
+/// to `progress`
 /// and saying every few seconds how long it has taken.
 async fn reporting<T>(
     work: impl Future<Output = T>,
     events: impl IntoIterator<Item = broadcast::Receiver<Event>>,
     progress: &dyn Fn(&str),
 ) -> T {
+    let events: Vec<_> = events.into_iter().collect();
+    // Every event the subscriptions can hold: what is looked at once the
+    // work has ended, so a busy stream cannot hold the result back.
+    let at_end = events.len() * EVENT_BUFFER;
     let mut events = stream::select_all(events.into_iter().map(|events| {
         Box::pin(stream::unfold(events, |mut events| async move {
             loop {
@@ -611,21 +616,53 @@ async fn reporting<T>(
     let mut ticks = interval_at(start + HEARTBEAT, HEARTBEAT);
     let mut work = pin!(work);
     let mut steps = Steps::default();
+    let mut report = |event: &Event| {
+        if event.name == "progress.update" {
+            if let Some(line) = steps.line(&event.data) {
+                progress(&line);
+            }
+        } else {
+            for line in warning_lines(event) {
+                progress(&line);
+            }
+        }
+    };
     loop {
         tokio::select! {
-            output = &mut work => return output,
-            Some(event) = events.next() => {
-                if event.name == "progress.update"
-                    && let Some(line) = steps.line(&event.data)
-                {
-                    progress(&line);
+            output = &mut work => {
+                // DSLite sends its events before the reply that ends the
+                // work, so one may still be queued: show what is ready now.
+                for _ in 0..at_end {
+                    match events.next().now_or_never() {
+                        Some(Some(event)) => report(&event),
+                        _ => break,
+                    }
                 }
+                return output;
             }
+            Some(event) = events.next() => report(&event),
             _ = ticks.tick() => {
                 progress(&format!("still loading after {} s", start.elapsed().as_secs()));
             }
         }
     }
+}
+
+/// The lines for a `statusMessage` event DSLite marks as a warning, such as
+/// the loader saying a section falls in memory it cannot write: one
+/// `warning: ` line per line of the message, without a prefix it already has.
+fn warning_lines(event: &Event) -> Vec<String> {
+    if event.name != "statusMessage" || event.data["type"] != "warning" {
+        return Vec::new();
+    }
+    let message = event.data["message"].as_str().unwrap_or_default();
+    message
+        .lines()
+        .map(str::trim)
+        .map(|line| line.strip_prefix("warning:").map_or(line, str::trim))
+        .filter(|line| !line.is_empty())
+        .map(|line| format!("warning: {line}"))
+        .collect()
 }
 
 /// Shapes DSLite's `progress.update` events into a few lines. A load sends
@@ -716,5 +753,119 @@ mod tests {
                 "Loading Program: done",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_dslite_warning_reaches_the_progress_lines() {
+        let (events, rx) = broadcast::channel(8);
+        let warning = json!({
+            "type": "warning",
+            "message": "C28xx_CPU1: Loader: One or more sections of your program falls into a memory region that is not writable.\n",
+        });
+        events
+            .send(Event {
+                name: "statusMessage".into(),
+                data: warning,
+            })
+            .unwrap();
+        let info = json!({ "type": "info", "message": "not shown" });
+        events
+            .send(Event {
+                name: "statusMessage".into(),
+                data: info,
+            })
+            .unwrap();
+        let lines = std::cell::RefCell::new(Vec::new());
+        let work = async {
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+        };
+        reporting(work, [rx], &|line: &str| {
+            lines.borrow_mut().push(line.to_owned())
+        })
+        .await;
+        assert_eq!(
+            *lines.borrow(),
+            [
+                "warning: C28xx_CPU1: Loader: One or more sections of your program falls into a memory region that is not writable."
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_warning_queued_when_the_work_ends_is_still_shown() {
+        let (events, rx) = broadcast::channel(8);
+        let warning = json!({ "type": "warning", "message": "sent before the reply" });
+        events
+            .send(Event {
+                name: "statusMessage".into(),
+                data: warning,
+            })
+            .unwrap();
+        let lines = std::cell::RefCell::new(Vec::new());
+        reporting(async {}, [rx], &|line: &str| {
+            lines.borrow_mut().push(line.to_owned())
+        })
+        .await;
+        assert_eq!(*lines.borrow(), ["warning: sent before the reply"]);
+    }
+
+    fn status(kind: &str, message: &str) -> Event {
+        Event {
+            name: "statusMessage".into(),
+            data: json!({ "type": kind, "message": message }),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_warning_behind_two_full_subscriptions_is_still_shown() {
+        let (first, first_rx) = broadcast::channel(EVENT_BUFFER);
+        let (second, second_rx) = broadcast::channel(EVENT_BUFFER);
+        for _ in 0..EVENT_BUFFER {
+            first.send(status("info", "not shown")).unwrap();
+        }
+        for _ in 1..EVENT_BUFFER {
+            second.send(status("info", "not shown")).unwrap();
+        }
+        second.send(status("warning", "last in its queue")).unwrap();
+        let lines = std::cell::RefCell::new(Vec::new());
+        let progress = |line: &str| lines.borrow_mut().push(line.to_owned());
+        reporting(async {}, [first_rx, second_rx], &progress).await;
+        assert_eq!(*lines.borrow(), ["warning: last in its queue"]);
+    }
+
+    #[tokio::test]
+    async fn a_busy_event_stream_does_not_hold_back_finished_work() {
+        // More ready events than a subscription holds in use: the work's
+        // result comes back without reading them all.
+        let (events, rx) = broadcast::channel(16 * EVENT_BUFFER);
+        for _ in 0..15 * EVENT_BUFFER {
+            events.send(status("info", "not shown")).unwrap();
+        }
+        events.send(status("warning", "past the bound")).unwrap();
+        let lines = std::cell::RefCell::new(Vec::new());
+        let progress = |line: &str| lines.borrow_mut().push(line.to_owned());
+        reporting(async {}, [rx], &progress).await;
+        assert!(lines.borrow().is_empty(), "{:?}", lines.borrow());
+    }
+
+    #[test]
+    fn warning_lines_handle_prefixes_and_several_lines() {
+        let event = |kind: &str, message: Json| Event {
+            name: "statusMessage".into(),
+            data: json!({ "type": kind, "message": message }),
+        };
+        assert_eq!(
+            warning_lines(&event("warning", json!("warning: already prefixed\n"))),
+            ["warning: already prefixed"]
+        );
+        assert_eq!(
+            warning_lines(&event("warning", json!("first\nsecond\n\n"))),
+            ["warning: first", "warning: second"]
+        );
+        assert!(warning_lines(&event("warning", json!(""))).is_empty());
+        assert!(warning_lines(&event("warning", Json::Null)).is_empty());
+        assert!(warning_lines(&event("info", json!("not shown"))).is_empty());
     }
 }
