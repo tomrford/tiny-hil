@@ -84,10 +84,14 @@ impl Signals {
         }
         Err(Failure {
             kind: Kind::Target,
-            message: format!(
-                "{} of {count} values were not written; the others were",
-                errors.len()
-            ),
+            message: if count == 1 {
+                format!("failed to write {}", errors[0].path)
+            } else {
+                format!(
+                    "failed to write {} of {count} firmware values",
+                    errors.len()
+                )
+            },
             errors,
             written,
         })

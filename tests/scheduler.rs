@@ -317,6 +317,12 @@ async fn a_set_says_which_values_it_wrote() {
     assert_eq!(failure.errors[0].path, "g_toggle");
     assert_eq!(probe.get(count.address), 3);
     assert_eq!(probe.get(started.address), 4);
+
+    let retry = serde_json::json!({ "g_toggle": 1 });
+    let writes = encode(signals.image(), retry.as_object().unwrap()).unwrap();
+    let failure = signals.set(writes).await.unwrap_err();
+    assert!(failure.written.is_empty());
+    assert!(failure.message.contains("g_toggle"), "{}", failure.message);
 }
 
 #[tokio::test(start_paused = true)]
