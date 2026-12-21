@@ -298,6 +298,32 @@ async fn a_failed_request_fails_only_its_accesses() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn get_keeps_other_chunks_without_retrying_a_failed_read() {
+    let image = Image::open("testdata/fixture.out").unwrap();
+    let table = image.resolve("g_table[0]").unwrap().address;
+    let count = image.resolve("g_block.count").unwrap().address;
+    let probe = Probe::default();
+    probe.set(count, 42);
+    probe.0.lock().unwrap().unmapped = Some(table..table + 1);
+    let signals = Signals::new(image, start(&probe));
+
+    let failure = signals
+        .get(&[
+            "g_table[0]".into(),
+            "g_block.count".into(),
+            "g_table[1]".into(),
+        ])
+        .await
+        .unwrap_err();
+    assert_eq!(failure.kind, Kind::Target);
+    let error = serde_json::to_value(failure).unwrap();
+    assert_eq!(error["values"], serde_json::json!({"g_block.count": 42}));
+    assert_eq!(error["errors"][0]["path"], "g_table[0]");
+    assert_eq!(error["errors"][1]["path"], "g_table[1]");
+    assert_eq!(probe.log(), [("read", table, 2), ("read", count, 1)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_set_says_which_values_it_wrote() {
     let image = Image::open("testdata/fixture.out").unwrap();
     let count = image.resolve("g_block.count").unwrap();

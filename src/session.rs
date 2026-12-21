@@ -29,7 +29,7 @@ use tokio::time::{Instant, interval_at, timeout};
 
 use crate::config::Settings;
 use crate::dslite::{self, Core, Debugger, Event, Process, Version};
-use crate::error::{Failure, Kind};
+use crate::error::{Failure, Kind, PathError};
 use crate::plan::Planner;
 use crate::scheduler::{DEFAULT_LIMIT, Scheduler};
 use crate::signals::{self, Signals};
@@ -369,21 +369,43 @@ impl Session {
     /// target has halted, when any path is the firmware's.
     pub async fn get(&self, paths: &[String]) -> Result<Map<String, Json>, Failure> {
         let (firmware, model) = self.split_paths(paths)?;
-        if model.is_empty() {
-            let values = within(COMMAND_TIMEOUT, "reading", self.signals.get(paths)).await??;
+        let mut result = if firmware.is_empty() {
+            Ok(Map::new())
+        } else {
+            within(COMMAND_TIMEOUT, "reading", self.signals.get(&firmware)).await?
+        };
+        let (read, mut errors) = match &mut result {
+            Ok(values) => (values, None),
+            Err(err) => match err.values.as_deref_mut() {
+                Some(values) => (values, Some(&mut err.errors)),
+                None => return result,
+            },
+        };
+        if !read.is_empty() {
+            // Partial reads need the same stale-value check as complete ones.
             self.check_running().await?;
-            return Ok(values);
         }
-        let mut read = Map::new();
-        if !firmware.is_empty() {
-            read = within(COMMAND_TIMEOUT, "reading", self.signals.get(&firmware)).await??;
-            self.check_running().await?;
+        if model.is_empty() {
+            return result;
         }
         let sim = &self.sim.as_ref().expect("sim paths need a sim").sim;
         let mut values = Map::new();
         for path in paths {
             match SimPath::parse(path) {
-                Some(path) => values.extend(sim.get(&path?)?),
+                Some(model_path) => match sim.get(&model_path?) {
+                    Ok(model_values) => values.extend(model_values),
+                    Err(err) => {
+                        // A model error must not replace a partial probe result.
+                        let Some(errors) = &mut errors else {
+                            return Err(err);
+                        };
+                        errors.push(PathError {
+                            path: path.clone(),
+                            kind: err.kind,
+                            message: err.message,
+                        });
+                    }
+                },
                 None => {
                     for scalar in
                         signals::scalars(self.signals.image(), std::slice::from_ref(path))?
@@ -395,7 +417,8 @@ impl Session {
                 }
             }
         }
-        Ok(values)
+        *read = values;
+        result
     }
 
     /// Writes a `set` object: nothing unless every value fits, then the

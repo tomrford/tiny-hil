@@ -149,6 +149,7 @@ pub fn check(image: &Image, sim: &SimConfig) -> Result<SimPlan, Failure> {
             message: format!("[sim] has {count} problems"),
             errors,
             written: Vec::new(),
+            values: None,
         }),
     }
 }
