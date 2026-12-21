@@ -32,7 +32,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub const NO_ARGS: [(); 0] = [];
 
 /// Events buffered per subscriber before the slowest one starts losing them.
-pub const EVENT_BUFFER: usize = 64;
+pub(crate) const EVENT_BUFFER: usize = 64;
 
 /// An unsolicited message, such as `targetState.changed` or `gelOutput`.
 #[derive(Clone, Debug, PartialEq)]
@@ -182,9 +182,8 @@ impl Connection {
         Ok((id, replied))
     }
 
-    /// Events received from now on. A subscriber that falls more than
-    /// [`EVENT_BUFFER`] events behind loses the oldest; the receiver reports
-    /// closed when the connection ends.
+    /// Events received from now on. A slow subscriber can lose the oldest
+    /// events. The receiver reports closed when the connection ends.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         match &*self.shared.state() {
             State::Open { events, .. } => events.subscribe(),
