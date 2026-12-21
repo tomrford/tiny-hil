@@ -29,7 +29,7 @@ use tokio::time::{Instant, interval_at, timeout};
 
 use crate::config::Settings;
 use crate::dslite::{self, Core, Debugger, Event, Process, Version};
-use crate::error::{Failure, Kind};
+use crate::error::{Failure, Kind, PathError};
 use crate::plan::Planner;
 use crate::scheduler::{DEFAULT_LIMIT, Scheduler};
 use crate::signals::{self, Signals};
@@ -374,10 +374,10 @@ impl Session {
         } else {
             within(COMMAND_TIMEOUT, "reading", self.signals.get(&firmware)).await?
         };
-        let read = match &mut result {
-            Ok(values) => values,
+        let (read, mut errors) = match &mut result {
+            Ok(values) => (values, None),
             Err(err) => match err.values.as_deref_mut() {
-                Some(values) => values,
+                Some(values) => (values, Some(&mut err.errors)),
                 None => return result,
             },
         };
@@ -392,7 +392,20 @@ impl Session {
         let mut values = Map::new();
         for path in paths {
             match SimPath::parse(path) {
-                Some(path) => values.extend(sim.get(&path?)?),
+                Some(model_path) => match sim.get(&model_path?) {
+                    Ok(model_values) => values.extend(model_values),
+                    Err(err) => {
+                        // A model error must not replace a partial probe result.
+                        let Some(errors) = &mut errors else {
+                            return Err(err);
+                        };
+                        errors.push(PathError {
+                            path: path.clone(),
+                            kind: err.kind,
+                            message: err.message,
+                        });
+                    }
+                },
                 None => {
                     for scalar in
                         signals::scalars(self.signals.image(), std::slice::from_ref(path))?
