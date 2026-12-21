@@ -7,11 +7,12 @@
 //! several requests and one request can serve parts of several jobs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::oneshot;
 
-use super::{Priority, ScheduleError};
+use super::{BlockResult, Priority, ScheduleError};
 use crate::plan::{Block, BlockWrite, Planner, Spans, Word};
 use crate::symbols::Write;
 
@@ -24,7 +25,7 @@ pub(super) enum Submission {
     Read {
         priority: Priority,
         blocks: Vec<Block>,
-        reply: oneshot::Sender<Result<Vec<Vec<u64>>, ScheduleError>>,
+        reply: ReadReply,
     },
     Write {
         priority: Priority,
@@ -67,8 +68,13 @@ struct Job {
     reply: Reply,
 }
 
+pub(super) enum ReadReply {
+    All(oneshot::Sender<Result<Vec<Vec<u64>>, ScheduleError>>),
+    Partial(oneshot::Sender<Vec<BlockResult>>),
+}
+
 enum Reply {
-    Read(oneshot::Sender<Result<Vec<Vec<u64>>, ScheduleError>>),
+    Read(ReadReply),
     Write(oneshot::Sender<Result<(), ScheduleError>>),
 }
 
@@ -88,8 +94,9 @@ enum State {
     /// To read: a read, or a unit to merge a write into.
     Unread,
     Reading,
-    /// The units read, for a read.
     Read(Vec<u64>),
+    /// All parts in a failed request share its error.
+    Failed(Arc<ScheduleError>),
     /// To write: the whole unit.
     Unwritten(u64),
     Writing,
@@ -127,14 +134,18 @@ impl Job {
     }
 
     fn done(&self) -> bool {
-        self.parts
-            .iter()
-            .all(|part| matches!(part.state, State::Read(_) | State::Written))
+        self.parts.iter().all(|part| {
+            matches!(
+                part.state,
+                State::Read(_) | State::Failed(_) | State::Written
+            )
+        })
     }
 
     fn abandoned(&self) -> bool {
         match &self.reply {
-            Reply::Read(reply) => reply.is_closed(),
+            Reply::Read(ReadReply::All(reply)) => reply.is_closed(),
+            Reply::Read(ReadReply::Partial(reply)) => reply.is_closed(),
             // Writes go ahead regardless.
             Reply::Write(_) => false,
         }
@@ -144,30 +155,33 @@ impl Job {
         (self.is_write() || other.is_write()) && self.extent.overlaps(&other.extent)
     }
 
-    fn finish(self) {
+    fn finish(self, result: Result<(), ScheduleError>) {
         match self.reply {
-            Reply::Read(reply) => {
-                let mut blocks = vec![Vec::new(); self.blocks];
+            Reply::Read(ReadReply::All(reply)) => {
+                let _ = reply.send(result.map(|()| {
+                    let mut blocks = vec![Vec::new(); self.blocks];
+                    for part in self.parts {
+                        if let State::Read(units) = part.state {
+                            blocks[part.block].extend(units);
+                        }
+                    }
+                    blocks
+                }));
+            }
+            Reply::Read(ReadReply::Partial(reply)) => {
+                let mut blocks = vec![Ok(Vec::new()); self.blocks];
                 for part in self.parts {
-                    if let State::Read(units) = part.state {
-                        blocks[part.block].extend(units);
+                    // One failed part invalidates the whole requested block.
+                    match (&mut blocks[part.block], part.state) {
+                        (Ok(units), State::Read(more)) => units.extend(more),
+                        (block, State::Failed(err)) => *block = Err(err),
+                        _ => {}
                     }
                 }
-                let _ = reply.send(Ok(blocks));
+                let _ = reply.send(blocks);
             }
             Reply::Write(reply) => {
-                let _ = reply.send(Ok(()));
-            }
-        }
-    }
-
-    fn fail(self, err: ScheduleError) {
-        match self.reply {
-            Reply::Read(reply) => {
-                let _ = reply.send(Err(err));
-            }
-            Reply::Write(reply) => {
-                let _ = reply.send(Err(err));
+                let _ = reply.send(result);
             }
         }
     }
@@ -250,7 +264,7 @@ impl Queue {
             reply,
         };
         if job.done() {
-            return job.finish();
+            return job.finish(Ok(()));
         }
         self.jobs.insert(self.next_job, job);
         self.next_job += 1;
@@ -437,41 +451,43 @@ impl Queue {
             jobs.dedup();
             jobs
         };
-        match result {
-            Ok(response) => {
-                for &(job, part, offset) in &flight.parts {
-                    let Some(job) = self.jobs.get_mut(&job) else {
-                        // Abandoned, or failed by another request.
-                        continue;
-                    };
-                    let part = &mut job.parts[part];
-                    part.state = match (&response, part.word) {
-                        (Response::Read(units), Some(word)) => {
-                            State::Unwritten(word.onto(units[offset]))
-                        }
-                        (Response::Read(units), None) => {
-                            State::Read(units[offset..offset + part.units].to_vec())
-                        }
-                        (Response::Written, _) => State::Written,
-                    };
+        let result = result.map_err(|message| {
+            Arc::new(ScheduleError::Access {
+                access: flight.access,
+                address: flight.block.address,
+                units: flight.block.units,
+                message,
+            })
+        });
+        for (id, index, offset) in flight.parts {
+            let Some(job) = self.jobs.get_mut(&id) else {
+                continue;
+            };
+            let part = &mut job.parts[index];
+            part.state = match (&result, part.word) {
+                (Ok(Response::Read(units)), Some(word)) => {
+                    State::Unwritten(word.onto(units[offset]))
                 }
-                for job in touched {
-                    if self.jobs.get(&job).is_some_and(Job::done) {
-                        self.jobs.remove(&job).expect("checked").finish();
-                    }
+                (Ok(Response::Read(units)), None) => {
+                    State::Read(units[offset..offset + part.units].to_vec())
                 }
-            }
-            Err(message) => {
-                for job in touched {
-                    if let Some(job) = self.jobs.remove(&job) {
-                        job.fail(ScheduleError::Access {
-                            access: flight.access,
-                            address: flight.block.address,
-                            units: flight.block.units,
-                            message: message.clone(),
-                        });
-                    }
-                }
+                (Ok(Response::Written), _) => State::Written,
+                (Err(err), _) => State::Failed(Arc::clone(err)),
+            };
+        }
+        for id in touched {
+            let Some(job) = self.jobs.get(&id) else {
+                continue;
+            };
+            if let Err(err) = &result
+                && !matches!(job.reply, Reply::Read(ReadReply::Partial(_)))
+            {
+                self.jobs
+                    .remove(&id)
+                    .expect("checked")
+                    .finish(Err(err.as_ref().clone()));
+            } else if job.done() {
+                self.jobs.remove(&id).expect("checked").finish(Ok(()));
             }
         }
     }
@@ -500,7 +516,7 @@ mod tests {
         queue.submit(Submission::Read {
             priority,
             blocks: blocks.iter().map(|&(a, n)| Block::new(a, n)).collect(),
-            reply,
+            reply: ReadReply::All(reply),
         });
         replied
     }

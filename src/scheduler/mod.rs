@@ -28,7 +28,9 @@ use crate::dslite::{Core, DsliteError};
 use crate::plan::{Block, Planner};
 use crate::symbols::Write;
 
-use queue::{Queue, Request, Response, Submission};
+use queue::{Queue, ReadReply, Request, Response, Submission};
+
+type BlockResult = Result<Vec<u64>, std::sync::Arc<ScheduleError>>;
 
 /// How urgent an access is. Higher priorities are sent first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -110,9 +112,24 @@ impl Scheduler {
         let _ = self.submissions.send(Submission::Read {
             priority,
             blocks,
-            reply,
+            reply: ReadReply::All(reply),
         });
         async move { replied.await.unwrap_or(Err(ScheduleError::Stopped)) }
+    }
+
+    /// Like `read`, but finish the other blocks if a probe request fails.
+    pub(crate) async fn read_partial(
+        &self,
+        priority: Priority,
+        blocks: Vec<Block>,
+    ) -> Result<Vec<BlockResult>, ScheduleError> {
+        let (reply, replied) = oneshot::channel();
+        let _ = self.submissions.send(Submission::Read {
+            priority,
+            blocks,
+            reply: ReadReply::Partial(reply),
+        });
+        replied.await.map_err(|_| ScheduleError::Stopped)
     }
 
     /// Writes encoded values, applied in order. Bitfields are read, merged

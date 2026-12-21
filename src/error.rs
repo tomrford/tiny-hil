@@ -2,6 +2,7 @@
 //! message, and the exit code the kind maps to.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value as Json};
 
 use crate::dslite::DsliteError;
 use crate::scheduler::ScheduleError;
@@ -14,13 +15,15 @@ use crate::symbols::SymbolsError;
 pub struct Failure {
     pub kind: Kind,
     pub message: String,
-    /// One entry per path that failed, when a batch had several, or when
-    /// a `set` was partly written.
+    /// One entry per affected path for probe errors or batch validation failures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<PathError>,
     /// The paths a failed `set` did write.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub written: Vec<String>,
+    /// Complete values returned alongside probe errors in a failed `get`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Box<Map<String, Json>>>,
 }
 
 /// Why one path of a batch failed.
@@ -95,6 +98,7 @@ impl Failure {
             message: message.into(),
             errors: Vec::new(),
             written: Vec::new(),
+            values: None,
         }
     }
 
@@ -110,6 +114,7 @@ impl Failure {
             message: format!("{} paths failed", errors.len()),
             errors,
             written: Vec::new(),
+            values: None,
         }
     }
 }

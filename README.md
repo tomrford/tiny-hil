@@ -88,6 +88,12 @@ their scalar members, and `set` takes the same shape. Enums read and write
 by enumerator name or number, floats JSON cannot hold read as `"NaN"` or
 `"inf"`, and a string can carry a number as `"0x8000"`.
 
+If a probe read fails, `get` exits 2 and returns the values it could
+read in `error.values`. Nearby paths can share a probe read. If that read
+fails, `error.errors` lists every affected scalar path, even if some would
+be readable on their own. `get` never retries a failed read. An unknown
+firmware path still fails the whole request before any reads.
+
 Exit codes: 0 done, 1 a request that cannot be right (usage, config,
 unknown path, value out of range, no daemon), 2 the target or daemon
 failed. Error kinds worth branching on:

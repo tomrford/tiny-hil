@@ -369,15 +369,24 @@ impl Session {
     /// target has halted, when any path is the firmware's.
     pub async fn get(&self, paths: &[String]) -> Result<Map<String, Json>, Failure> {
         let (firmware, model) = self.split_paths(paths)?;
-        if model.is_empty() {
-            let values = within(COMMAND_TIMEOUT, "reading", self.signals.get(paths)).await??;
+        let mut result = if firmware.is_empty() {
+            Ok(Map::new())
+        } else {
+            within(COMMAND_TIMEOUT, "reading", self.signals.get(&firmware)).await?
+        };
+        let read = match &mut result {
+            Ok(values) => values,
+            Err(err) => match err.values.as_deref_mut() {
+                Some(values) => values,
+                None => return result,
+            },
+        };
+        if !read.is_empty() {
+            // Partial reads need the same stale-value check as complete ones.
             self.check_running().await?;
-            return Ok(values);
         }
-        let mut read = Map::new();
-        if !firmware.is_empty() {
-            read = within(COMMAND_TIMEOUT, "reading", self.signals.get(&firmware)).await??;
-            self.check_running().await?;
+        if model.is_empty() {
+            return result;
         }
         let sim = &self.sim.as_ref().expect("sim paths need a sim").sim;
         let mut values = Map::new();
@@ -395,7 +404,8 @@ impl Session {
                 }
             }
         }
-        Ok(values)
+        *read = values;
+        result
     }
 
     /// Writes a `set` object: nothing unless every value fits, then the

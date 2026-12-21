@@ -39,13 +39,43 @@ impl Signals {
             .iter()
             .map(|scalar| Block::new(scalar.address, scalar.units))
             .collect();
-        let units = self.scheduler.read(Priority::Interactive, blocks).await?;
+        let units = self
+            .scheduler
+            .read_partial(Priority::Interactive, blocks)
+            .await?;
         let mut values = Map::new();
+        let mut errors = Vec::new();
         for (scalar, units) in scalars.iter().zip(units) {
-            let value = scalar.decode(&units)?;
-            values.insert(scalar.path.clone(), to_json(scalar, &value));
+            match units {
+                Ok(units) => {
+                    let value = scalar.decode(&units)?;
+                    values.insert(scalar.path.clone(), to_json(scalar, &value));
+                }
+                Err(err) => errors.push(PathError {
+                    path: scalar.path.clone(),
+                    kind: Kind::Target,
+                    message: err.to_string(),
+                }),
+            }
         }
-        Ok(values)
+        if errors.is_empty() {
+            return Ok(values);
+        }
+        Err(Failure {
+            kind: Kind::Target,
+            message: if scalars.len() == 1 {
+                errors[0].message.clone()
+            } else {
+                format!(
+                    "failed to read {} of {} firmware values",
+                    errors.len(),
+                    scalars.len()
+                )
+            },
+            errors,
+            values: Some(Box::new(values)),
+            written: Vec::new(),
+        })
     }
 
     /// Writes values already checked by [`encode`], each as its own access.
@@ -94,6 +124,7 @@ impl Signals {
             },
             errors,
             written,
+            values: None,
         })
     }
 }
