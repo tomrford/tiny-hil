@@ -80,7 +80,7 @@ real; only the inputs the user chooses to override change.
   there are no transactions: everything is validated first, then each
   value is written on its own and the result says which landed. Values go
   out in address order rather than JSON order, which lets adjacent ones
-  share a request (the README gives the bitfield exception).
+  share a request. [Bitfields](scripting.md#write-ordering) are the exception.
 - **Tearing is bounded, not prevented.** The probe reads words one at a
   time, about 28.5 µs apart. Retrying until two reads agree would fail for
   values updated at kHz rates, and cannot tell a torn value from a real
