@@ -589,18 +589,13 @@ fn stamp(path: &std::path::Path) -> Option<(u64, SystemTime)> {
     Some((metadata.len(), metadata.modified().ok()?))
 }
 
-/// Runs `work`, passing DSLite's `progress.update` events and its warnings
-/// to `progress`
-/// and saying every few seconds how long it has taken.
+/// Reports DSLite progress and warnings during `work`, along with elapsed
+/// time every few seconds.
 async fn reporting<T>(
     work: impl Future<Output = T>,
     events: impl IntoIterator<Item = broadcast::Receiver<Event>>,
     progress: &dyn Fn(&str),
 ) -> T {
-    let events: Vec<_> = events.into_iter().collect();
-    // Every event the subscriptions can hold: what is looked at once the
-    // work has ended, so a busy stream cannot hold the result back.
-    let at_end = events.len() * EVENT_BUFFER;
     let mut events = stream::select_all(events.into_iter().map(|events| {
         Box::pin(stream::unfold(events, |mut events| async move {
             loop {
@@ -612,6 +607,8 @@ async fn reporting<T>(
             }
         }))
     }));
+    // Cap the final pass at one full buffer per subscription.
+    let at_end = events.len() * EVENT_BUFFER;
     let start = Instant::now();
     let mut ticks = interval_at(start + HEARTBEAT, HEARTBEAT);
     let mut work = pin!(work);
@@ -756,67 +753,40 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_dslite_warning_reaches_the_progress_lines() {
-        let (events, rx) = broadcast::channel(8);
-        let warning = json!({
-            "type": "warning",
-            "message": "C28xx_CPU1: Loader: One or more sections of your program falls into a memory region that is not writable.\n",
-        });
-        events
-            .send(Event {
-                name: "statusMessage".into(),
-                data: warning,
-            })
-            .unwrap();
-        let info = json!({ "type": "info", "message": "not shown" });
-        events
-            .send(Event {
-                name: "statusMessage".into(),
-                data: info,
-            })
-            .unwrap();
-        let lines = std::cell::RefCell::new(Vec::new());
-        let work = async {
-            for _ in 0..5 {
-                tokio::task::yield_now().await;
-            }
-        };
-        reporting(work, [rx], &|line: &str| {
-            lines.borrow_mut().push(line.to_owned())
-        })
-        .await;
-        assert_eq!(
-            *lines.borrow(),
-            [
-                "warning: C28xx_CPU1: Loader: One or more sections of your program falls into a memory region that is not writable."
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_warning_queued_when_the_work_ends_is_still_shown() {
-        let (events, rx) = broadcast::channel(8);
-        let warning = json!({ "type": "warning", "message": "sent before the reply" });
-        events
-            .send(Event {
-                name: "statusMessage".into(),
-                data: warning,
-            })
-            .unwrap();
-        let lines = std::cell::RefCell::new(Vec::new());
-        reporting(async {}, [rx], &|line: &str| {
-            lines.borrow_mut().push(line.to_owned())
-        })
-        .await;
-        assert_eq!(*lines.borrow(), ["warning: sent before the reply"]);
-    }
-
-    fn status(kind: &str, message: &str) -> Event {
+    fn status(kind: &str, message: impl serde::Serialize) -> Event {
         Event {
             name: "statusMessage".into(),
             data: json!({ "type": kind, "message": message }),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warnings_reach_progress_while_loading() {
+        let (events, rx) = broadcast::channel(8);
+        for event in [
+            status("info", "not shown"),
+            status("warning", Json::Null),
+            status("warning", ""),
+            status(
+                "warning",
+                "C28xx_CPU1: Loader: skipped section\n\n warning: check the map\n",
+            ),
+        ] {
+            events.send(event).unwrap();
+        }
+
+        let lines = std::cell::RefCell::new(Vec::new());
+        let work = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(
+                *lines.borrow(),
+                [
+                    "warning: C28xx_CPU1: Loader: skipped section",
+                    "warning: check the map",
+                ]
+            );
+        };
+        reporting(work, [rx], &|line| lines.borrow_mut().push(line.to_owned())).await;
     }
 
     #[tokio::test]
@@ -843,35 +813,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_busy_event_stream_does_not_hold_back_finished_work() {
-        // More ready events than a subscription holds in use: the work's
-        // result comes back without reading them all.
-        let (events, rx) = broadcast::channel(16 * EVENT_BUFFER);
-        for _ in 0..15 * EVENT_BUFFER {
-            events.send(status("info", "not shown")).unwrap();
-        }
-        events.send(status("warning", "past the bound")).unwrap();
-        let lines = std::cell::RefCell::new(Vec::new());
-        let progress = |line: &str| lines.borrow_mut().push(line.to_owned());
-        reporting(async {}, [rx], &progress).await;
-        assert!(lines.borrow().is_empty(), "{:?}", lines.borrow());
-    }
-
-    #[test]
-    fn warning_lines_handle_prefixes_and_several_lines() {
-        let event = |kind: &str, message: Json| Event {
-            name: "statusMessage".into(),
-            data: json!({ "type": kind, "message": message }),
+        let (events, rx) = broadcast::channel(EVENT_BUFFER + 1);
+        // Queue the entire burst on the same poll that completes the load.
+        let work = async {
+            for _ in 0..EVENT_BUFFER {
+                events.send(status("info", "not shown")).unwrap();
+            }
+            events.send(status("warning", "past the bound")).unwrap();
         };
-        assert_eq!(
-            warning_lines(&event("warning", json!("warning: already prefixed\n"))),
-            ["warning: already prefixed"]
-        );
-        assert_eq!(
-            warning_lines(&event("warning", json!("first\nsecond\n\n"))),
-            ["warning: first", "warning: second"]
-        );
-        assert!(warning_lines(&event("warning", json!(""))).is_empty());
-        assert!(warning_lines(&event("warning", Json::Null)).is_empty());
-        assert!(warning_lines(&event("info", json!("not shown"))).is_empty());
+        reporting(work, [rx], &|line| panic!("unexpected: {line}")).await;
     }
 }

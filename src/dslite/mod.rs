@@ -20,7 +20,8 @@ mod debugger;
 mod error;
 mod process;
 
-pub use connection::{Connection, EVENT_BUFFER, Event, NO_ARGS, Reply};
+pub(crate) use connection::EVENT_BUFFER;
+pub use connection::{Connection, Event, NO_ARGS, Reply};
 pub use debugger::{Core, Cores, Debugger, Version};
 pub use error::DsliteError;
 pub use process::Process;
