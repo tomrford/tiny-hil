@@ -80,23 +80,17 @@ neither can CLA locals, which share an overlaid scratchpad.
 
 ### Output
 
-Every command prints one JSON document on stdout, errors included
-(`{"error": {"kind", "message", "errors"}}`); only `--help` and
-`--version` print text. `get` returns an object of
-path to value in the order asked, with structs and arrays expanded into
-their scalar members, and `set` takes the same shape. Enums read and write
-by enumerator name or number, floats JSON cannot hold read as `"NaN"` or
-`"inf"`, and a string can carry a number as `"0x8000"`.
+Except for `--help` and `--version`, stdout is one JSON document, even on
+failure. `get` maps paths to values in request order, expanding structs and
+arrays into scalars. `set` takes the same shape. Enums accept names or
+numbers, non-finite floats read as strings such as `"NaN"` or `"inf"`,
+and numbers can be written as strings such as `"0x8000"`.
 
-If a probe read fails, `get` exits 2 and returns the values it could
-read in `error.values`. Nearby paths can share a probe read. If that read
-fails, `error.errors` lists every affected scalar path, even if some would
-be readable on their own. `get` never retries a failed read. An unknown
-firmware path still fails the whole request before any reads.
+Exit codes are 0 for success, 1 for an invalid request or missing daemon,
+and 2 for a target or daemon failure. On a probe read failure, `get` puts
+successful values in `error.values` and affected paths in `error.errors`.
 
-Exit codes: 0 done, 1 a request that cannot be right (usage, config,
-unknown path, value out of range, no daemon), 2 the target or daemon
-failed. Error kinds worth branching on:
+Scripts can branch on `error.kind`.
 
 - `halted`: the firmware halted by itself (a breakpoint, or a reset that
   did not boot). Values are stale; `restart` brings it back.
